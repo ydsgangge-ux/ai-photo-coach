@@ -1,54 +1,51 @@
-# AI Photo Coach
+**简体中文** | [English](README_EN.md)
 
-An Android camera app that acts as a real-time photography coach: it checks your
-framing, matches reference poses, picks the best shot from a burst, suggests
-scene-aware color looks, and can call an optional OpenAI-compatible vision model
-for shot advice and photo ideas. Built with Kotlin, CameraX 1.6, Camera2 interop
-and Material 3.
+# AI Photo Coach（AI 摄影教练）
 
-## Features
+一款会实时指导你拍照的 Android 相机应用：实时检查构图、匹配参考姿势、从连拍中挑出最佳一张、按场景推荐色彩滤镜，并可选接入 OpenAI 兼容的视觉大模型，给出拍摄建议和拍摄灵感。基于 Kotlin、CameraX 1.6、Camera2 interop 和 Material 3 构建。
 
-| Area | What you get |
+## 功能特性
+
+| 模块 | 功能说明 |
 | --- | --- |
-| **Camera** | Photo, Video, Pro (manual ISO / shutter / white balance / focus), QR scan, Night and Portrait where the device supports CameraX Extensions, plus Dual front + back picture-in-picture video. Burst capture, flash / screen flash, HDR / Ultra HDR, 3:4 / 9:16 / 1:1 aspect presets, RAW (DNG), grids, level, histogram, focus peaking, self-timer and volume-key shutter. |
-| **AI composition coach** | On-device ML Kit analysis with live framing scores, subject placement, horizon level and move/zoom arrows. |
-| **Reference matching** | Pick a reference photo from the gallery or from **17 built-in portrait/pose presets**; the app overlays a silhouette and target box, scores how closely you match, and guides you into place. |
-| **Burst best-shot** | Hold the shutter to capture a burst; the app scores sharpness, open eyes and smiles, then recommends the best frame. |
-| **Scene & looks** | On-device scene detection recommends a color look; the editor includes **22 color looks**, strength control, before/after compare and crop/rotate/flip. |
-| **Beauty** | Editor retouching with skin smoothing, whitening and rosy tint sliders, plus one-tap **Auto beauty**. |
-| **Cloud AI (optional)** | Bring your own OpenAI-compatible endpoint and API key (Qwen, Zhipu GLM, Kimi, MiniMax, Hunyuan, DeepSeek presets). Tap **AI ideas** to get a scene critique and 3 step-by-step photo ideas with camera-move guidance. The UI language follows the app language. |
-| **Gallery & system** | Swipeable viewer, share, EXIF details, delete; handles IMAGE_CAPTURE / VIDEO_CAPTURE intents and launcher shortcuts. |
+| **相机** | 拍照、录像、专业模式（手动 ISO / 快门 / 白平衡 / 对焦）、扫码、设备支持时的夜景与人像模式，以及前后双摄画中画视频。支持连拍、闪光灯 / 屏幕补光、HDR / Ultra HDR、3:4 / 9:16 / 1:1 画幅、RAW（DNG）、网格、水平仪、直方图、峰值对焦、定时拍摄和音量键快门。 |
+| **AI 构图教练** | 端侧 ML Kit 实时分析，显示构图评分、主体位置、地平线水平度，并用箭头引导移动和变焦。 |
+| **参考图匹配** | 可从相册选图，或使用内置 **17 张人像 / 姿势预设**；实时叠加半透明轮廓和目标框，给出匹配度评分并引导你站到正确位置。 |
+| **连拍最佳选片** | 按住快门连拍，自动按清晰度、睁眼、微笑等维度打分，推荐最佳一张。 |
+| **场景与滤镜** | 端侧识别拍摄场景并推荐色调；编辑器内置 **22 款色彩滤镜**，支持强度调节、按住对比原图、裁剪 / 旋转 / 镜像。 |
+| **美颜** | 编辑器支持磨皮、美白、红润滑杆调节，以及一键自然美颜。 |
+| **云端 AI（可选）** | 可自行配置 OpenAI 兼容接口和 API Key（内置通义千问、智谱 GLM、Kimi、MiniMax、混元、DeepSeek 等预设）。点击「AI 灵感」获取场景点评和 3 个分步骤拍摄灵感，并带镜头移动引导。界面语言跟随 App 语言。 |
+| **相册与系统集成** | 支持滑动查看、分享、EXIF 信息、删除；兼容 IMAGE_CAPTURE / VIDEO_CAPTURE 调用和桌面快捷方式。 |
 
-## Architecture
+## 项目结构
 
 \`\`\`
 app/src/main/java/com/customcamera/app/
-├── camera/      CameraController (CameraX session owner) + state/event models
-├── coach/       Framing coach, reference matching, burst scoring, scene/looks,
-│                beauty, cloud AI client, step checker and camera-move logic
-├── ui/          CameraActivity, CoachOverlayView and custom views
-├── gallery/     Gallery, viewer, photo editor (crop, looks, beauty) and saver
-├── settings/    AppSettings, language, cloud provider settings
-├── scan/        QR/barcode result presentation and actions
-└── util/        Decoding, EXIF, location, shortcuts, feedback
+├── camera/      CameraController（CameraX 会话管理）+ 状态/事件模型
+├── coach/       构图教练、参考图匹配、连拍评分、场景/滤镜、美颜、
+│                云端 AI 客户端、步骤检查与镜头移动逻辑
+├── ui/          CameraActivity、CoachOverlayView 及自定义视图
+├── gallery/     相册、查看器、照片编辑器（裁剪 / 滤镜 / 美颜）与保存
+├── settings/    AppSettings、语言、云端 AI 服务商设置
+├── scan/        二维码 / 条形码结果展示与操作
+└── util/        图片解码、EXIF、定位、快捷方式、拍摄反馈
 \`\`\`
 
-Reference preset images live in \`app/src/main/assets/presets/\`. Cloud AI is off
-until configured; API keys are stored locally in app preferences.
+参考图预设位于 \`app/src/main/assets/presets/\`。云端 AI 默认关闭，配置后才会启用；API Key 只保存在本机应用设置中。
 
-## Building
+## 构建方式
 
-Requirements: JDK 17+, Android SDK with platform 36.
+环境要求：JDK 17+、Android SDK（platform 36）。
 
 \`\`\`bash
-./gradlew :app:assembleDebug            # debug APK (applicationId tribixbite.customcamera.debug)
-./gradlew :app:testDebugUnitTest        # JVM unit tests
+./gradlew :app:assembleDebug            # 调试 APK（applicationId 为 tribixbite.customcamera.debug）
+./gradlew :app:testDebugUnitTest        # JVM 单元测试
 ./gradlew :app:lintDebug
-./gradlew :app:assembleStaging          # R8-shrunk build
-./gradlew :app:assembleRelease          # signed with keystore.properties, else unsigned
+./gradlew :app:assembleStaging          # R8 压缩构建
+./gradlew :app:assembleRelease          # 有 keystore.properties 则签名，否则输出未签名包
 \`\`\`
 
-On-device tests:
+真机测试：
 
 \`\`\`bash
 ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest
@@ -57,12 +54,10 @@ adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.
 adb shell am instrument -w tribixbite.customcamera.debug.test/androidx.test.runner.AndroidJUnitRunner
 \`\`\`
 
-## Privacy
+## 隐私说明
 
-See [PRIVACY.md](PRIVACY.md). Photos stay on the device; the optional cloud AI
-only sends a downscaled frame when you tap the AI action, directly to the
-provider you configured.
+详见 [PRIVACY.md](PRIVACY.md)。照片只保存在本机；可选的云端 AI 只在你主动点击 AI 功能时，将一张压缩后的画面直接发送给你自己配置的服务商。
 
-## License
+## 开源协议
 
-MIT — see [LICENSE](LICENSE). Based on the open-source CustomCamera project.
+MIT，详见 [LICENSE](LICENSE)。项目基于开源项目 CustomCamera。
