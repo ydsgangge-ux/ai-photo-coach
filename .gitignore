@@ -1,0 +1,26 @@
+# Gradle / build output
+.gradle/
+build/
+app/build/
+/local.properties
+/captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# Signing material — never commit
+*.jks
+*.keystore
+keystore.properties
+
+# Store-listing scratch renders
+/dist/
+
+# Agent worktrees / local notes
+.claude/worktrees/
+/memory/
+/CLAUDE.md
