@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="grid_entries">
+        <item>关闭</item>
+        <item>三分法</item>
+        <item>黄金比例</item>
+        <item>正方形</item>
+    </string-array>
+    <string-array name="grid_values" translatable="false">
+        <item>off</item>
+        <item>thirds</item>
+        <item>golden</item>
+        <item>square</item>
+    </string-array>
+
+    <string-array name="volume_entries">
+        <item>拍照 / 录像</item>
+        <item>变焦</item>
+        <item>调节音量</item>
+    </string-array>
+    <string-array name="volume_values" translatable="false">
+        <item>shutter</item>
+        <item>zoom</item>
+        <item>volume</item>
+    </string-array>
+
+    <string-array name="photo_quality_entries">
+        <item>最佳画质</item>
+        <item>最快快门与连拍</item>
+        <item>零快门延迟（需支持）</item>
+    </string-array>
+    <string-array name="photo_quality_values" translatable="false">
+        <item>quality</item>
+        <item>latency</item>
+        <item>zsl</item>
+    </string-array>
+
+    <string-array name="video_quality_entries">
+        <item>4K（2160p）</item>
+        <item>全高清（1080p）</item>
+        <item>高清（720p）</item>
+        <item>标清（480p）</item>
+    </string-array>
+    <string-array name="video_quality_values" translatable="false">
+        <item>uhd</item>
+        <item>fhd</item>
+        <item>hd</item>
+        <item>sd</item>
+    </string-array>
+
+    <string-array name="language_entries">
+        <item>跟随系统</item>
+        <item>简体中文</item>
+        <item>English</item>
+    </string-array>
+    <string-array name="language_values" translatable="false">
+        <item>system</item>
+        <item>zh-CN</item>
+        <item>en</item>
+    </string-array>
+
+    <string-array name="cloud_provider_entries">
+        <item>通义千问 Qwen3-VL Plus</item>
+        <item>智谱 GLM-5V Turbo</item>
+        <item>Kimi K3.1 Pro（Moonshot）</item>
+        <item>MiniMax M4</item>
+        <item>腾讯混元 Hy4（TokenHub）</item>
+        <item>DeepSeek V4.1 Flash</item>
+        <item>自定义（OpenAI 兼容）</item>
+    </string-array>
+    <string-array name="cloud_provider_values" translatable="false">
+        <item>qwen</item>
+        <item>zhipu</item>
+        <item>kimi</item>
+        <item>minimax</item>
+        <item>hunyuan</item>
+        <item>deepseek</item>
+        <item>custom</item>
+    </string-array>
+</resources>

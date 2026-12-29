@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Photo editor (crop & rotate). Kept apart from strings.xml so the editor can evolve independently. -->
+<resources>
+    <string name="viewer_crop">裁剪与旋转</string>
+    <string name="editor_title">裁剪与旋转</string>
+    <string name="editor_save">保存副本</string>
+    <string name="editor_saving">正在保存副本…</string>
+    <string name="editor_saved">已保存副本</string>
+    <string name="editor_save_failed">无法保存编辑后的副本</string>
+    <string name="editor_load_failed">无法打开此照片</string>
+    <string name="editor_rotate">旋转</string>
+    <string name="editor_flip">翻转</string>
+    <string name="editor_reset">重置</string>
+    <string name="editor_aspect_free">自由</string>
+    <string name="editor_aspect_original">原始</string>
+    <string name="editor_discard_title">放弃更改？</string>
+    <string name="editor_discard_body">原图不会被修改。你的裁剪和旋转将会丢失。</string>
+    <string name="editor_discard">放弃</string>
+    <string name="cd_editor_close">关闭编辑器</string>
+    <string name="cd_editor_rotate">顺时针旋转 90 度</string>
+    <string name="cd_editor_flip">水平翻转</string>
+    <string name="cd_editor_reset">撤销所有更改</string>
+    <string name="cd_crop_area">裁剪区域。拖动边角或边缘调整大小，或在内部拖动移动。</string>
+</resources>

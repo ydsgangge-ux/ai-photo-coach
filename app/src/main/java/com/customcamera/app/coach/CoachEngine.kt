@@ -1,0 +1,581 @@
+package com.customcamera.app.coach
+
+import android.content.Context
+import android.hardware.SensorManager
+import android.os.SystemClock
+import android.util.Log
+import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.ImageProxy
+import com.customcamera.app.R
+import com.customcamera.app.coach.ai.CameraMove
+import com.customcamera.app.coach.ai.MoveProgress
+import com.customcamera.app.coach.cloud.PhotoIdea
+import com.customcamera.app.coach.cloud.SceneAdvice
+import com.customcamera.app.coach.detectors.PrimarySubjectSelector
+import com.customcamera.app.coach.effects.EffectLibrary
+import com.customcamera.app.coach.effects.LookAdvisor
+import com.customcamera.app.coach.match.MatchCoach
+import com.customcamera.app.coach.match.MatchReference
+import com.customcamera.app.coach.match.MatchScore
+import com.customcamera.app.coach.model.Box
+import com.customcamera.app.coach.model.BodyPose
+import com.customcamera.app.coach.model.FrameFacts
+import com.customcamera.app.coach.model.Joint
+import com.customcamera.app.coach.model.PanAngles
+import com.customcamera.app.coach.model.Pt
+import com.customcamera.app.coach.model.Subject
+import com.customcamera.app.coach.model.SubjectKind
+import com.customcamera.app.coach.model.Suggestion
+import com.customcamera.app.coach.model.ViewSize
+import com.customcamera.app.coach.rules.RuleEngine
+import com.customcamera.app.coach.scene.FrameStats
+import com.customcamera.app.coach.scene.SceneClassifier
+import com.customcamera.app.coach.scene.SceneCondition
+import com.customcamera.app.coach.scene.SceneEvidence
+import com.customcamera.app.coach.scene.YuvPlane
+import com.customcamera.app.coach.score.ScoreMeter
+import com.customcamera.app.coach.score.ShotScore
+import com.customcamera.app.coach.sensors.TiltProvider
+import com.customcamera.app.coach.style.ShootingStyle
+import com.customcamera.app.coach.style.ShootingStyles
+import com.customcamera.app.coach.smoothing.BoxSmoother
+import com.customcamera.app.coach.smoothing.SuggestionArbiter
+import com.customcamera.app.coach.steps.StepCheck
+import com.customcamera.app.coach.steps.StepChecker
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
+import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.ObjectDetector
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
+import com.google.mlkit.vision.pose.Pose
+import com.google.mlkit.vision.pose.PoseDetection
+import com.google.mlkit.vision.pose.PoseDetector
+import com.google.mlkit.vision.pose.PoseLandmark
+import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlin.math.tan
+
+/** Everything the viewfinder overlay needs to draw the live coach. */
+data class CoachUiState(
+    val active: Boolean = false,
+    /** Upright analysis image size; boxes/points below are in these pixel coordinates. */
+    val sourceWidth: Int = 0,
+    val sourceHeight: Int = 0,
+    val mirrored: Boolean = false,
+    val subjectBox: Box? = null,
+    val subjectKind: SubjectKind? = null,
+    val suggestion: Suggestion? = null,
+    val score: ShotScore? = null,
+    val rollDegrees: Float = 0f,
+    val fps: Float = 0f,
+    val style: ShootingStyle = ShootingStyles.AUTO,
+    /** Rotating creative tip for the active style (or light advice). */
+    val styleTip: String? = null,
+    /** True while guiding towards a reference photo. */
+    val matchActive: Boolean = false,
+    /** Match closeness and per-part scores, null while the subject isn't in frame. */
+    val matchScore: MatchScore? = null,
+    val matchMatched: Boolean = false,
+    /** Where the reference photo fits in analysis px, and where its subject belongs. */
+    val matchPlace: Box? = null,
+    val matchTarget: Box? = null,
+    /** What kind of shot is in front of the camera. */
+    val scene: SceneCondition = SceneCondition.EVERYDAY,
+    /** Look id from [EffectLibrary] that suits the scene, or null. */
+    val suggestedLook: String? = null,
+    /** Cloud AI advice for the frame that was scanned, or null. */
+    val aiAdvice: String? = null,
+    val aiWhy: String? = null,
+    /** Direction arrow the AI asked for, and how much of it is done (0..1). */
+    val aiMove: CameraMove? = null,
+    val aiMoveProgress: Float = 0f,
+    /** Selected photo idea and the step being verified. */
+    val aiIdea: PhotoIdea? = null,
+    val aiStepIndex: Int = 0,
+    val aiStepProgress: Float = 0f,
+    val aiStepsDone: Boolean = false,
+    /** Look id suggested by the AI (advice or idea), or null. */
+    val aiFilterId: String? = null,
+)
+
+/**
+ * On-device live photography coach.
+ *
+ * Analysis core ported from PhotoCoach-Android (MIT, TanKKH): primary subject selection, framing
+ * rules (level, thirds placement, headroom/crop, subject size, too tight), suggestion arbitration,
+ * shot score and device roll. Frames are analysed synchronously on the camera's analysis executor;
+ * results are published as immutable [CoachUiState] for the overlay.
+ */
+@OptIn(ExperimentalGetImage::class)
+class CoachEngine(context: Context) {
+
+    private val appContext: Context = context.applicationContext
+
+    val tilt = TiltProvider(context.getSystemService(Context.SENSOR_SERVICE) as SensorManager)
+
+    private val faceDetector: FaceDetector = FaceDetection.getClient(
+        FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
+            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+            .build(),
+    )
+
+    private val objectDetector: ObjectDetector = ObjectDetection.getClient(
+        ObjectDetectorOptions.Builder()
+            .setDetectorMode(ObjectDetectorOptions.STREAM_MODE)
+            .build(),
+    )
+
+    private val poseDetector: PoseDetector = PoseDetection.getClient(
+        PoseDetectorOptions.Builder()
+            .setDetectorMode(PoseDetectorOptions.SINGLE_IMAGE_MODE)
+            .build(),
+    )
+
+    private val selector = PrimarySubjectSelector()
+    private val boxSmoother = BoxSmoother()
+    private val ruleEngine = RuleEngine()
+    private val arbiter = SuggestionArbiter()
+    private val scoreMeter = ScoreMeter()
+    private val fpsCounter = FpsCounter()
+    private val sceneClassifier = SceneClassifier()
+    private var scene = SceneCondition.EVERYDAY
+    private var sceneAtMs = 0L
+
+    private var aiAdviceText: String? = null
+    private var aiWhyText: String? = null
+    private var aiMove: CameraMove? = null
+    private var aiMoveTracker: MoveProgress? = null
+    private var aiMoveProgress = 0f
+    private var aiFilterId: String? = null
+    private var aiIdea: PhotoIdea? = null
+    private var aiStepIndex = 0
+    private var aiStepProgress = 0f
+    private var aiStepsDone = false
+    private var aiStepChecker: StepChecker? = null
+    private var aiStepNoneSinceMs = 0L
+
+    @Volatile
+    private var matchReference: MatchReference? = null
+    private var matchCoach: MatchCoach? = null
+
+    @Volatile
+    private var enabled: Boolean = true
+
+    @Volatile
+    private var mirrored: Boolean = false
+
+    @Volatile
+    private var zoomRatio: Float = 1f
+
+    @Volatile
+    private var maxZoomRatio: Float = 1f
+
+    @Volatile
+    private var minZoomRatio: Float = 1f
+
+    @Volatile
+    private var style: ShootingStyle = ShootingStyles.AUTO
+    private var tipIndex = 0
+    private var tipAtMs = 0L
+
+    private var pose: BodyPose? = null
+    private var poseAtMs: Long = 0L
+    private var lastPoseAtMs: Long = 0L
+    private var stats: FrameStats? = null
+    private var statsAtMs: Long = 0L
+
+    private val _state = MutableStateFlow(CoachUiState())
+    val state: StateFlow<CoachUiState> = _state.asStateFlow()
+
+    fun setEnabled(value: Boolean) {
+        if (enabled == value) return
+        enabled = value
+        resetTransient()
+    }
+
+    fun setMirrored(value: Boolean) {
+        mirrored = value
+    }
+
+    fun setZoom(ratio: Float, max: Float, min: Float) {
+        zoomRatio = ratio
+        maxZoomRatio = max
+        minZoomRatio = min
+    }
+
+    /** Switches the shooting style: composition guide, subject placement, target size and tips. */
+    fun setStyle(value: ShootingStyle) {
+        if (style.key == value.key) return
+        style = value
+        ruleEngine.applyStyle(value)
+        arbiter.reset()
+        scoreMeter.reset()
+        tipIndex = 0
+        tipAtMs = 0L
+        _state.value = _state.value.copy(style = value)
+    }
+
+    /** Starts guiding towards [reference]; null stops matching and returns to normal coaching. */
+    fun setMatch(reference: MatchReference?) {
+        matchReference = reference
+        matchCoach = reference?.let { MatchCoach(it) }
+        ruleEngine.reset()
+        arbiter.reset()
+        val current = _state.value
+        _state.value = current.copy(
+            matchActive = reference != null,
+            matchScore = null,
+            matchMatched = false,
+            matchPlace = null,
+            matchTarget = null,
+            suggestion = null,
+        )
+    }
+
+    fun matchReference(): MatchReference? = matchReference
+
+    /** Shows one-shot AI advice: text plus an optional camera-move arrow. */
+    fun setAiAdvice(advice: SceneAdvice) {
+        aiAdviceText = advice.advice.takeIf { it.isNotBlank() }
+        aiWhyText = advice.why
+        aiMove = advice.move
+        aiMoveTracker = advice.move?.let { MoveProgress(it) }
+        aiMoveProgress = 0f
+        aiFilterId = advice.filterId
+        aiIdea = null
+        aiStepChecker = null
+        aiStepIndex = 0
+        aiStepProgress = 0f
+        aiStepsDone = false
+        aiStepNoneSinceMs = 0L
+        _state.value = _state.value.copy(
+            aiAdvice = aiAdviceText,
+            aiWhy = aiWhyText,
+            aiMove = aiMove,
+            aiMoveProgress = 0f,
+            aiIdea = null,
+            aiStepIndex = 0,
+            aiStepProgress = 0f,
+            aiStepsDone = false,
+            aiFilterId = aiFilterId,
+        )
+    }
+
+    /** Switches the live guidance to a chosen idea: its steps tick as the user follows them. */
+    fun startAiIdea(idea: PhotoIdea) {
+        aiIdea = idea
+        aiStepIndex = 0
+        aiStepProgress = 0f
+        aiStepsDone = false
+        aiStepNoneSinceMs = 0L
+        aiStepChecker = idea.steps.firstOrNull()?.let { StepChecker(it.check) }
+        aiAdviceText = null
+        aiWhyText = null
+        aiMove = null
+        aiMoveTracker = null
+        aiMoveProgress = 0f
+        aiFilterId = idea.lookId
+        _state.value = _state.value.copy(
+            aiAdvice = null,
+            aiWhy = null,
+            aiMove = null,
+            aiMoveProgress = 0f,
+            aiIdea = idea,
+            aiStepIndex = 0,
+            aiStepProgress = 0f,
+            aiStepsDone = false,
+            aiFilterId = aiFilterId,
+        )
+    }
+
+    fun clearAi() {
+        resetAiFields()
+        _state.value = _state.value.copy(
+            aiAdvice = null,
+            aiWhy = null,
+            aiMove = null,
+            aiMoveProgress = 0f,
+            aiIdea = null,
+            aiStepIndex = 0,
+            aiStepProgress = 0f,
+            aiStepsDone = false,
+            aiFilterId = null,
+        )
+    }
+
+    private fun resetAiFields() {
+        aiAdviceText = null
+        aiWhyText = null
+        aiMove = null
+        aiMoveTracker = null
+        aiMoveProgress = 0f
+        aiFilterId = null
+        aiIdea = null
+        aiStepChecker = null
+        aiStepIndex = 0
+        aiStepProgress = 0f
+        aiStepsDone = false
+        aiStepNoneSinceMs = 0L
+    }
+
+    /** Clears all smoothing/rule/arbiter state; call on camera rebind or mode change. */
+    fun clearOutputs() {
+        resetTransient()
+        stats = null
+        statsAtMs = 0L
+        pose = null
+        poseAtMs = 0L
+        lastPoseAtMs = 0L
+    }
+
+    private fun resetTransient() {
+        selector.reset()
+        boxSmoother.reset()
+        fpsCounter.reset()
+        ruleEngine.reset()
+        arbiter.reset()
+        scoreMeter.reset()
+        matchCoach?.reset()
+        sceneClassifier.reset()
+        scene = SceneCondition.EVERYDAY
+        sceneAtMs = 0L
+        resetAiFields()
+        tipIndex = 0
+        tipAtMs = 0L
+        _state.value = CoachUiState(style = style, matchActive = matchCoach != null)
+    }
+
+    fun startTilt() = tilt.start()
+
+    fun stopTilt() = tilt.stop()
+
+    fun shutdown() {
+        stopTilt()
+        runCatching { faceDetector.close() }
+        runCatching { objectDetector.close() }
+        runCatching { poseDetector.close() }
+    }
+
+    /** Called from the camera analysis executor for every coaching frame. */
+    fun analyzeFrame(proxy: ImageProxy) {
+        if (!enabled) return
+        val media = proxy.image ?: return
+        val rotation = proxy.imageInfo.rotationDegrees
+        val uprightW = if (rotation == 90 || rotation == 270) proxy.height else proxy.width
+        val uprightH = if (rotation == 90 || rotation == 270) proxy.width else proxy.height
+        if (uprightW <= 0 || uprightH <= 0) return
+        val now = SystemClock.elapsedRealtime()
+        try {
+            val faces = runCatching {
+                Tasks.await(faceDetector.process(InputImage.fromMediaImage(media, rotation)))
+            }.getOrElse {
+                Log.w(TAG, "face detection failed", it)
+                emptyList()
+            }
+            val objects = runCatching {
+                Tasks.await(objectDetector.process(InputImage.fromMediaImage(media, rotation)))
+            }.getOrElse {
+                Log.w(TAG, "object detection failed", it)
+                emptyList()
+            }
+
+            val candidates = ArrayList<Subject>(faces.size + objects.size)
+            faces.forEach { face ->
+                val r = face.boundingBox
+                candidates += Subject(
+                    box = Box(r.left.toFloat(), r.top.toFloat(), r.right.toFloat(), r.bottom.toFloat()),
+                    kind = SubjectKind.FACE,
+                    confidence = 1f,
+                )
+            }
+            val sceneLabels = HashMap<String, Float>()
+            objects.forEach { obj ->
+                val r = obj.boundingBox
+                candidates += Subject(
+                    box = Box(r.left.toFloat(), r.top.toFloat(), r.right.toFloat(), r.bottom.toFloat()),
+                    kind = SubjectKind.OBJECT,
+                    confidence = obj.labels.maxOfOrNull { it.confidence } ?: 1f,
+                )
+                obj.labels.forEach { label ->
+                    sceneLabels[label.text] = maxOf(sceneLabels[label.text] ?: 0f, label.confidence)
+                }
+            }
+
+            if (now - statsAtMs >= TuningParams.STATS_INTERVAL_MS) {
+                statsAtMs = now
+                stats = statsOf(proxy)
+            }
+
+            val vs = ViewSize(uprightW.toFloat(), uprightH.toFloat())
+            val raw = selector.select(candidates, vs)
+            val smoothed = if (raw == null) {
+                boxSmoother.reset()
+                null
+            } else {
+                raw.copy(box = boxSmoother.smooth(raw.box))
+            }
+
+            if (smoothed?.kind == SubjectKind.FACE && now - lastPoseAtMs >= TuningParams.POSE_INTERVAL_MS) {
+                lastPoseAtMs = now
+                val detected = runCatching {
+                    Tasks.await(poseDetector.process(InputImage.fromMediaImage(media, rotation)))
+                }.getOrNull()
+                pose = BodyPose(jointsOf(detected))
+                poseAtMs = now
+            }
+
+            if (now - sceneAtMs >= TuningParams.SCENE_INTERVAL_MS) {
+                sceneAtMs = now
+                val faceArea = smoothed?.takeIf { it.kind == SubjectKind.FACE }
+                    ?.let { it.box.area / vs.area } ?: 0f
+                scene = sceneClassifier.update(SceneEvidence(sceneLabels, stats, faceArea))
+            }
+
+            val facts = FrameFacts(
+                timestampMs = now,
+                viewSize = vs,
+                subject = smoothed,
+                rollDegrees = tilt.roll.value,
+                zoomRatio = zoomRatio,
+                maxZoomRatio = maxZoomRatio,
+                minZoomRatio = minZoomRatio,
+                pose = pose?.takeIf { now - poseAtMs <= TuningParams.POSE_MAX_AGE_MS },
+                stats = stats,
+            )
+            val match = matchCoach
+            val matchState = match?.update(facts, stats, maxZoomRatio)
+            val suggestion = if (match != null) {
+                matchState?.tip
+            } else {
+                arbiter.update(facts, ruleEngine.evaluate(facts))
+            }
+            val score = scoreMeter.update(facts, stats)
+            val fps = fpsCounter.tick(now)
+            val reference = matchReference
+
+            // AI arrow progress and idea step checks run on the same facts.
+            aiMoveTracker?.let { tracker ->
+                val focalPx = vs.width / (2f * tan(Math.toRadians((TuningParams.PAN_FALLBACK_FOV_DEG / 2f).toDouble())).toFloat())
+                aiMoveProgress = tracker.update(PanAngles.ZERO, facts, focalPx)
+            }
+            val idea = aiIdea
+            if (idea != null && !aiStepsDone) {
+                val step = idea.steps.getOrNull(aiStepIndex)
+                if (step != null) {
+                    if (step.check == StepCheck.NONE) {
+                        if (aiStepNoneSinceMs == 0L) aiStepNoneSinceMs = now
+                        aiStepProgress = ((now - aiStepNoneSinceMs) / AI_READ_STEP_MS.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        val checker = aiStepChecker ?: StepChecker(step.check).also { aiStepChecker = it }
+                        aiStepProgress = checker.update(facts)
+                    }
+                    if (aiStepProgress >= 1f) advanceAiStep(idea)
+                }
+            }
+
+            _state.value = CoachUiState(
+                active = true,
+                sourceWidth = uprightW,
+                sourceHeight = uprightH,
+                mirrored = mirrored,
+                subjectBox = smoothed?.box,
+                subjectKind = smoothed?.kind,
+                suggestion = suggestion,
+                score = score,
+                rollDegrees = facts.rollDegrees,
+                fps = fps,
+                style = style,
+                styleTip = creativeTip(now, stats),
+                matchActive = match != null,
+                matchScore = matchState?.score,
+                matchMatched = matchState?.matched ?: false,
+                matchPlace = if (match != null) reference?.place(vs) else null,
+                matchTarget = if (match != null) reference?.target(vs) else null,
+                scene = scene,
+                suggestedLook = LookAdvisor.bestFor(scene)?.id,
+                aiAdvice = aiAdviceText,
+                aiWhy = aiWhyText,
+                aiMove = aiMove,
+                aiMoveProgress = aiMoveProgress,
+                aiIdea = idea,
+                aiStepIndex = aiStepIndex,
+                aiStepProgress = aiStepProgress,
+                aiStepsDone = aiStepsDone,
+                aiFilterId = aiFilterId,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "coach frame failed", e)
+        }
+    }
+
+    private fun advanceAiStep(idea: PhotoIdea) {
+        val next = aiStepIndex + 1
+        if (next >= idea.steps.size) {
+            aiStepsDone = true
+            aiStepIndex = idea.steps.size
+            aiStepProgress = 1f
+        } else {
+            aiStepIndex = next
+            aiStepProgress = 0f
+            aiStepNoneSinceMs = 0L
+            aiStepChecker = StepChecker(idea.steps[next].check)
+        }
+    }
+
+    /** Contextual light advice when light is poor, otherwise a rotating tip for the active style. */
+    private fun creativeTip(now: Long, stats: FrameStats?): String? {
+        val contextual = when {
+            stats == null -> null
+            stats.brightFraction >= 0.12f && stats.darkFraction >= 0.35f -> R.string.coach_lighting_backlit
+            stats.meanLuma < 0.16f -> R.string.coach_lighting_dark
+            stats.meanLuma > 0.82f || stats.brightFraction > 0.45f -> R.string.coach_lighting_bright
+            else -> null
+        }
+        if (contextual != null) return appContext.getString(contextual)
+        val tips = style.tipRes
+        if (tips.isEmpty()) return null
+        if (tipAtMs == 0L) {
+            tipAtMs = now
+        } else if (now - tipAtMs >= TIP_ROTATE_MS) {
+            tipAtMs = now
+            tipIndex = (tipIndex + 1) % tips.size
+        }
+        return appContext.getString(tips[tipIndex % tips.size])
+    }
+
+    private fun statsOf(proxy: ImageProxy): FrameStats? {
+        if (proxy.planes.size < 3) return null
+        val (y, u, v) = proxy.planes.map { YuvPlane(it.buffer, it.rowStride, it.pixelStride) }
+        return FrameStats.of(proxy.width, proxy.height, y, u, v)
+    }
+
+    private fun jointsOf(pose: Pose?): Map<Joint, Pt> {
+        if (pose == null) return emptyMap()
+        return LANDMARKS.mapNotNull { (joint, type) ->
+            pose.getPoseLandmark(type)
+                ?.takeIf { it.inFrameLikelihood >= TuningParams.POSE_MIN_LIKELIHOOD }
+                ?.let { joint to Pt(it.position.x, it.position.y) }
+        }.toMap()
+    }
+
+    private companion object {
+        const val TAG = "CoachEngine"
+        const val TIP_ROTATE_MS = 4000L
+        const val AI_READ_STEP_MS = 1600L
+        val LANDMARKS = mapOf(
+            Joint.NOSE to PoseLandmark.NOSE,
+            Joint.LEFT_KNEE to PoseLandmark.LEFT_KNEE,
+            Joint.RIGHT_KNEE to PoseLandmark.RIGHT_KNEE,
+            Joint.LEFT_ANKLE to PoseLandmark.LEFT_ANKLE,
+            Joint.RIGHT_ANKLE to PoseLandmark.RIGHT_ANKLE,
+        )
+    }
+}

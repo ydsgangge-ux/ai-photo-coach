@@ -1,0 +1,190 @@
+import java.util.Properties
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+}
+
+// ---------------------------------------------------------------------------
+// Versioning: version.properties is the single source of truth.
+// ---------------------------------------------------------------------------
+val versionProps = Properties().apply {
+    rootProject.file("version.properties").inputStream().use { load(it) }
+}
+val versionMajor = (versionProps["VERSION_MAJOR"] as String).toInt()
+val versionMinor = (versionProps["VERSION_MINOR"] as String).toInt()
+val versionPatch = (versionProps["VERSION_PATCH"] as String).toInt()
+
+// Guard the place values so a field overflow cannot produce a versionCode
+// lower than one already published (Play rejects downgrades).
+require(versionMinor < 100 && versionPatch < 100) {
+    "versionCode scheme overflow: MINOR ($versionMinor) and PATCH ($versionPatch) must be < 100"
+}
+
+// ---------------------------------------------------------------------------
+// Release signing: read from keystore.properties (gitignored) or env vars.
+// Without either, release builds fall back to the debug key with a warning so
+// local `assembleRelease` still works; such an artifact must NOT be uploaded.
+// ---------------------------------------------------------------------------
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.isFile) f.inputStream().use { load(it) }
+}
+fun signingValue(key: String, env: String): String? =
+    (keystoreProps[key] as String?) ?: System.getenv(env)
+
+val releaseStoreFile = signingValue("storeFile", "CC_KEYSTORE_PATH")
+
+android {
+    namespace = "com.customcamera.app"
+    compileSdk = libs.versions.compileSdk.get().toInt()
+
+    defaultConfig {
+        applicationId = "tribixbite.customcamera"
+        minSdk = libs.versions.minSdk.get().toInt()
+        targetSdk = libs.versions.targetSdk.get().toInt()
+        versionCode = versionMajor * 10_000 + versionMinor * 100 + versionPatch
+        versionName = "$versionMajor.$versionMinor.$versionPatch"
+
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        vectorDrawables.useSupportLibrary = true
+    }
+
+    signingConfigs {
+        if (releaseStoreFile != null) {
+            create("release") {
+                storeFile = rootProject.file(releaseStoreFile)
+                storePassword = signingValue("storePassword", "CC_KEYSTORE_PASSWORD")
+                keyAlias = signingValue("keyAlias", "CC_KEY_ALIAS")
+                keyPassword = signingValue("keyPassword", "CC_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+        }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            // Unsigned without a keystore (app-release-unsigned.apk): F-Droid builds
+            // this way and compares the result with the signed GitHub release APK.
+            // Use the `staging` variant for an installable shrunk build.
+            signingConfig = signingConfigs.findByName("release")
+            // AGP writes the git revision into META-INF/version-control-info.textproto
+            // at packaging (resource excludes do not reach it); a checkout without
+            // .git or at another commit would then not reproduce the release.
+            vcsInfo.include = false
+        }
+        // Release code (R8 + resource shrinking) under its own applicationId and the
+        // debug key, so the shrunk build can be installed and smoke-tested beside
+        // a Play-installed release.
+        create("staging") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".staging"
+            versionNameSuffix = "-staging"
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        viewBinding = true
+        buildConfig = true
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
+    packaging {
+        resources {
+            excludes += setOf("/META-INF/{AL2.0,LGPL2.1}")
+        }
+    }
+
+    // F-Droid rejects the dependency-metadata signing block (encrypted for Google
+    // only) and it would also differ from what an F-Droid build produces.
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
+    // Play requires an App Bundle; per-language/density/ABI splits are generated by Play.
+    bundle {
+        language { enableSplit = true }
+        density { enableSplit = true }
+        abi { enableSplit = true }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
+// Warn only when a release artifact is actually being produced without a real key.
+gradle.taskGraph.whenReady {
+    val buildingRelease = allTasks.any { it.name.contains("Release") && it.project == project }
+    if (buildingRelease && releaseStoreFile == null) {
+        // CI release builds pass -PrequireReleaseSigning so a debug-signed bundle can never ship.
+        if (project.hasProperty("requireReleaseSigning")) {
+            throw GradleException("Release signing required but no keystore is configured (keystore.properties or CC_KEYSTORE_* env).")
+        }
+        logger.warn(
+            "CustomCamera: no release keystore configured — the release build is UNSIGNED " +
+                "(build the `staging` variant for an installable shrunk APK)."
+        )
+    }
+}
+
+dependencies {
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.appcompat)
+    implementation(libs.material)
+    implementation(libs.androidx.activity.ktx)
+    implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.lifecycle.viewmodel.ktx)
+    implementation(libs.androidx.constraintlayout)
+    implementation(libs.androidx.recyclerview)
+    implementation(libs.androidx.viewpager2)
+    implementation(libs.androidx.preference.ktx)
+    implementation(libs.androidx.splashscreen)
+    implementation(libs.androidx.exifinterface)
+    implementation(libs.kotlinx.coroutines.android)
+
+    implementation(libs.camerax.core)
+    implementation(libs.camerax.camera2)
+    implementation(libs.camerax.lifecycle)
+    implementation(libs.camerax.view)
+    implementation(libs.camerax.video)
+    implementation(libs.camerax.extensions)
+    implementation(libs.zxing.core)
+
+    // On-device live photography coach (PhotoCoach analysis core, ML Kit).
+    implementation(libs.mlkit.face.detection)
+    implementation(libs.mlkit.objectdetection)
+    implementation(libs.mlkit.pose.detection)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
+
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.rules)
+    androidTestImplementation(libs.espresso.core)
+    androidTestImplementation(libs.uiautomator)
+}
