@@ -11,6 +11,9 @@
     <string name="motion_capturing">动态照片拍摄中…</string>
     <string name="motion_saved">动态照片已保存，长按查看</string>
     <string name="motion_failed">动态照片拍摄失败</string>
+    <string name="stereo_motion_working">正在用 GPU 生成 3D 动态照片…</string>
+    <string name="stereo_motion_saved">3D 动态照片已保存，长按播放</string>
+    <string name="stereo_motion_failed">生成 3D 动态照片失败</string>
     <string name="mode_dual">双摄</string>
     <string name="mode_pro">专业</string>
     <string name="mode_scan">扫描</string>

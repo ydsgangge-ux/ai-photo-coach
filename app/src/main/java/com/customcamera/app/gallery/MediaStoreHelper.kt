@@ -55,6 +55,10 @@ object MediaStoreHelper {
     fun motionTarget(time: Date): Target =
         target("MV_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(time) + ".jpg", MediaNaming.Kind.PHOTO, time.time)
 
+    /** Insert target for a generated side-by-side 3D motion photo. */
+    fun stereoMotionTarget(time: Date): Target =
+        target("SBS_MV_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(time) + ".jpg", MediaNaming.Kind.PHOTO, time.time)
+
     /** Insert target for a generated side-by-side 3D image. */
     fun stereoTarget(time: Date): Target =
         target("SBS_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(time) + ".jpg", MediaNaming.Kind.PHOTO, time.time)

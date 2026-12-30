@@ -1,0 +1,380 @@
+package com.customcamera.app.coach.stereo
+
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES20
+import android.opengl.GLUtils
+import androidx.annotation.WorkerThread
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetectorOptions
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * Turns a short motion-photo clip into a side-by-side (SBS) pseudo-3D clip.
+ *
+ * Frames are sampled from the clip, uploaded to a GLES texture and warped by a
+ * fragment shader: foreground pixels (a soft ellipse around the detected face)
+ * shift in opposite directions for the left/right eye, while the background
+ * stays put. The shader renders straight into a MediaCodec encoder surface.
+ */
+object StereoVideoProcessor {
+
+    const val DEFAULT_PARALLAX = 0.012f
+    const val MIN_PARALLAX = 0.004f
+    const val MAX_PARALLAX = 0.03f
+
+    private const val OUTPUT_FPS = 20
+    private const val MAX_DIM = 720
+    private const val MAX_FRAMES = 45
+    private const val BIT_RATE = 3_500_000
+    private const val MIME = "video/avc"
+    private const val INNER_R2 = 0.45f * 0.45f
+
+    private const val VERTEX_SHADER = """
+        attribute vec4 aPos;
+        attribute vec2 aUv;
+        varying vec2 vUv;
+        void main() {
+            gl_Position = aPos;
+            vUv = aUv;
+        }
+    """
+
+    private const val FRAGMENT_SHADER = """
+        precision mediump float;
+        varying vec2 vUv;
+        uniform sampler2D uTex;
+        uniform float uDir;
+        uniform float uShift;
+        uniform float uCrop;
+        uniform vec2 uCenter;
+        uniform vec2 uRadius;
+        void main() {
+            vec2 p = (vUv - uCenter) / uRadius;
+            float r2 = dot(p, p);
+            float depth = 1.0 - smoothstep(0.2025, 1.0, r2);
+            vec2 uv = mix(vec2(uCrop), vec2(1.0 - uCrop), vUv);
+            uv.x += uDir * uShift * depth;
+            gl_FragColor = texture2D(uTex, clamp(uv, 0.0, 1.0));
+        }
+    """
+
+    private class MuxState {
+        var trackIndex = -1
+        var started = false
+    }
+
+    /**
+     * Processes [source] into [output] (an H.264 MP4, no audio). Returns true when
+     * at least one frame was encoded. Safe to call from a worker thread.
+     */
+    @WorkerThread
+    fun process(source: File, output: File, parallaxFraction: Float = DEFAULT_PARALLAX): Boolean {
+        if (!source.isFile || source.length() < 1024) return false
+        val retriever = MediaMetadataRetriever()
+        var encoder: MediaCodec? = null
+        var muxer: MediaMuxer? = null
+        var egl: EglEnv? = null
+        var first: Bitmap? = null
+        var success = false
+        try {
+            retriever.setDataSource(source.absolutePath)
+            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                ?.takeIf { it > 0 } ?: 1500L
+            val rawFirst = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.frameAtTime ?: return false
+            first = rotateIfNeeded(rawFirst, rotation)
+            if (first.width <= 0 || first.height <= 0) return false
+
+            val scale = min(1f, MAX_DIM.toFloat() / max(first.width, first.height))
+            val viewW = even((first.width * scale).roundToInt().coerceAtLeast(16))
+            val viewH = even((first.height * scale).roundToInt().coerceAtLeast(16))
+            val outW = viewW * 2
+            val outH = viewH
+            val frac = parallaxFraction.coerceIn(MIN_PARALLAX, MAX_PARALLAX)
+
+            val face = detectLargestFace(first)
+            val cx = face?.let { ((it.left + it.right) / 2f) / first.width } ?: 0.5f
+            val cy = face?.let { (it.bottom + it.height() * 1.2f) / first.height } ?: 0.5f
+            val rx = face?.let { max(it.width() * 2.2f, first.width * 0.22f) / first.width } ?: 0.38f
+            val ry = face?.let { max(it.height() * 3.2f, first.height * 0.30f) / first.height } ?: 0.48f
+
+            val frameCount = ((durationMs * OUTPUT_FPS + 999) / 1000).toInt().coerceIn(1, MAX_FRAMES)
+
+            val format = MediaFormat.createVideoFormat(MIME, outW, outH).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE)
+                setInteger(MediaFormat.KEY_FRAME_RATE, OUTPUT_FPS)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+            encoder = MediaCodec.createEncoderByType(MIME).apply {
+                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                start()
+            }
+            val inputSurface = encoder.createInputSurface()
+            muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val state = MuxState()
+            egl = EglEnv.create(inputSurface)
+            val program = buildProgram()
+            val textureId = createTexture()
+            val quad = FloatBuffer.allocate(16).apply {
+                // x, y, u, v — v=0 is the bitmap's top row, so the image is upright.
+                put(-1f); put(-1f); put(0f); put(1f)
+                put(1f); put(-1f); put(1f); put(1f)
+                put(-1f); put(1f); put(0f); put(0f)
+                put(1f); put(1f); put(1f); put(0f)
+                position(0)
+            }
+            val aPos = GLES20.glGetAttribLocation(program, "aPos")
+            val aUv = GLES20.glGetAttribLocation(program, "aUv")
+            val uTex = GLES20.glGetUniformLocation(program, "uTex")
+            val uDir = GLES20.glGetUniformLocation(program, "uDir")
+            val uShift = GLES20.glGetUniformLocation(program, "uShift")
+            val uCrop = GLES20.glGetUniformLocation(program, "uCrop")
+            val uCenter = GLES20.glGetUniformLocation(program, "uCenter")
+            val uRadius = GLES20.glGetUniformLocation(program, "uRadius")
+
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDisable(GLES20.GL_BLEND)
+            GLES20.glUseProgram(program)
+            GLES20.glUniform1i(uTex, 0)
+            GLES20.glUniform1f(uShift, frac)
+            GLES20.glUniform1f(uCrop, frac + 0.002f)
+            GLES20.glUniform2f(uCenter, cx, cy)
+            GLES20.glUniform2f(uRadius, rx, ry)
+            quad.position(0)
+            GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 16, quad)
+            GLES20.glEnableVertexAttribArray(aPos)
+            quad.position(2)
+            GLES20.glVertexAttribPointer(aUv, 2, GLES20.GL_FLOAT, false, 16, quad)
+            GLES20.glEnableVertexAttribArray(aUv)
+
+            for (i in 0 until frameCount) {
+                val timeUs = i * 1_000_000L / OUTPUT_FPS
+                val frame = if (i == 0) {
+                    first
+                } else {
+                    val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: break
+                    rotateIfNeeded(raw, rotation)
+                }
+                GLES20.glClearColor(0f, 0f, 0f, 1f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, frame, 0)
+
+                GLES20.glViewport(0, 0, viewW, viewH)
+                GLES20.glUniform1f(uDir, -1f)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+                GLES20.glViewport(viewW, 0, viewW, viewH)
+                GLES20.glUniform1f(uDir, 1f)
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+                egl.setPresentationTime(timeUs * 1000L)
+                egl.swapBuffers()
+                drainEncoder(encoder, muxer, state, endOfStream = false)
+                if (i > 0 && frame !== first) frame.recycle()
+            }
+            encoder.signalEndOfInputStream()
+            val eos = drainEncoder(encoder, muxer, state, endOfStream = true)
+            success = state.started && eos
+            runCatching { if (state.started) muxer.stop() }
+        } catch (e: Exception) {
+            success = false
+        } finally {
+            runCatching { egl?.release() }
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
+            runCatching { muxer?.release() }
+            runCatching { retriever.release() }
+            runCatching { first?.recycle() }
+            if (!success) runCatching { output.delete() }
+        }
+        return success
+    }
+
+    private fun even(value: Int): Int = if (value % 2 == 0) value else value + 1
+
+    private fun rotateIfNeeded(bitmap: Bitmap, rotation: Int): Bitmap {
+        val normalized = ((rotation % 360) + 360) % 360
+        if (normalized == 0) return bitmap
+        val matrix = Matrix().apply { postRotate(normalized.toFloat()) }
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (rotated !== bitmap) bitmap.recycle()
+        return rotated
+    }
+
+    private fun detectLargestFace(bitmap: Bitmap): Rect? {
+        val detector = FaceDetection.getClient(
+            FaceDetectorOptions.Builder()
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
+                .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
+                .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+                .build(),
+        )
+        return try {
+            val faces = Tasks.await(detector.process(InputImage.fromBitmap(bitmap, 0)))
+            faces.maxByOrNull { it.boundingBox.width().toLong() * it.boundingBox.height() }?.boundingBox
+        } catch (e: Exception) {
+            null
+        } finally {
+            runCatching { detector.close() }
+        }
+    }
+
+    private fun buildProgram(): Int {
+        val vertex = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
+        val fragment = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
+        val program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, vertex)
+        GLES20.glAttachShader(program, fragment)
+        GLES20.glLinkProgram(program)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, status, 0)
+        GLES20.glDeleteShader(vertex)
+        GLES20.glDeleteShader(fragment)
+        if (status[0] == 0) {
+            val log = GLES20.glGetProgramInfoLog(program)
+            GLES20.glDeleteProgram(program)
+            throw IllegalStateException("GL program link failed: $log")
+        }
+        return program
+    }
+
+    private fun compileShader(type: Int, source: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, source)
+        GLES20.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
+        if (status[0] == 0) {
+            val log = GLES20.glGetShaderInfoLog(shader)
+            GLES20.glDeleteShader(shader)
+            throw IllegalStateException("GL shader compile failed: $log")
+        }
+        return shader
+    }
+
+    private fun createTexture(): Int {
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        val id = ids[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, id)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        return id
+    }
+
+    private fun drainEncoder(encoder: MediaCodec, muxer: MediaMuxer, state: MuxState, endOfStream: Boolean): Boolean {
+        val info = MediaCodec.BufferInfo()
+        val deadline = System.currentTimeMillis() + 10_000L
+        while (true) {
+            val timeout = if (endOfStream) 10_000L else 0L
+            val index = encoder.dequeueOutputBuffer(info, timeout)
+            when {
+                index == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                    if (!endOfStream) return false
+                    if (System.currentTimeMillis() > deadline) return false
+                }
+                index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    if (!state.started) {
+                        state.trackIndex = muxer.addTrack(encoder.outputFormat)
+                        muxer.start()
+                        state.started = true
+                    }
+                }
+                index >= 0 -> {
+                    val buffer: ByteBuffer? = encoder.getOutputBuffer(index)
+                    if (buffer != null) {
+                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
+                        if (info.size > 0 && state.started) {
+                            buffer.position(info.offset)
+                            buffer.limit(info.offset + info.size)
+                            muxer.writeSampleData(state.trackIndex, buffer, info)
+                        }
+                    }
+                    encoder.releaseOutputBuffer(index, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return true
+                }
+            }
+        }
+    }
+
+    private class EglEnv(
+        private val display: EGLDisplay,
+        private val context: EGLContext,
+        private val surface: EGLSurface,
+    ) {
+        fun setPresentationTime(nanos: Long) {
+            EGLExt.eglPresentationTimeANDROID(display, surface, nanos)
+        }
+
+        fun swapBuffers() {
+            EGL14.eglSwapBuffers(display, surface)
+        }
+
+        fun release() {
+            EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            EGL14.eglDestroySurface(display, surface)
+            EGL14.eglDestroyContext(display, context)
+            EGL14.eglReleaseThread()
+            EGL14.eglTerminate(display)
+        }
+
+        companion object {
+            fun create(windowSurface: android.view.Surface): EglEnv {
+                val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+                if (display == EGL14.EGL_NO_DISPLAY) throw IllegalStateException("no EGL display")
+                val version = IntArray(2)
+                if (!EGL14.eglInitialize(display, version, 0, version, 1)) throw IllegalStateException("eglInitialize failed")
+                val configAttribs = intArrayOf(
+                    EGL14.EGL_RED_SIZE, 8,
+                    EGL14.EGL_GREEN_SIZE, 8,
+                    EGL14.EGL_BLUE_SIZE, 8,
+                    EGL14.EGL_ALPHA_SIZE, 8,
+                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                    EGL14.EGL_NONE,
+                )
+                val configs = arrayOfNulls<EGLConfig>(1)
+                val count = IntArray(1)
+                if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, count, 0) || count[0] <= 0) {
+                    throw IllegalStateException("no EGL config")
+                }
+                val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+                val context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+                if (context == EGL14.EGL_NO_CONTEXT) throw IllegalStateException("eglCreateContext failed")
+                val surface = EGL14.eglCreateWindowSurface(display, configs[0], windowSurface, intArrayOf(EGL14.EGL_NONE), 0)
+                if (surface == EGL14.EGL_NO_SURFACE) throw IllegalStateException("eglCreateWindowSurface failed")
+                if (!EGL14.eglMakeCurrent(display, surface, surface, context)) throw IllegalStateException("eglMakeCurrent failed")
+                return EglEnv(display, context, surface)
+            }
+        }
+    }
+}

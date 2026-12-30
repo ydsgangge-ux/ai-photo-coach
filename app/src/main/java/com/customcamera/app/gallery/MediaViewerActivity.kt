@@ -21,6 +21,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import com.customcamera.app.R
+import com.customcamera.app.coach.stereo.StereoVideoProcessor
 import com.customcamera.app.core.ExposureMath
 import com.customcamera.app.core.TimeFormat
 import com.customcamera.app.databinding.ActivityViewerBinding
@@ -46,6 +47,7 @@ class MediaViewerActivity : AppCompatActivity() {
     private val items = mutableListOf<MediaItem>()
     private lateinit var adapter: PageAdapter
     private var chromeVisible = true
+    private var stereoMotionBusy = false
 
     /** In-app crop & rotate: on success, reload and show the new copy. */
     private val editorLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -76,9 +78,7 @@ class MediaViewerActivity : AppCompatActivity() {
                     true
                 }
                 R.id.action_stereo -> {
-                    current()?.takeUnless { item -> item.isVideo }?.let { item ->
-                        startActivity(StereoViewerActivity.intent(this, item.uri))
-                    }
+                    current()?.takeUnless { item -> item.isVideo }?.let(::openStereo)
                     true
                 }
                 else -> false
@@ -107,6 +107,43 @@ class MediaViewerActivity : AppCompatActivity() {
     override fun onPause() {
         adapter.stopVideos()
         super.onPause()
+    }
+
+    /**
+     * Static photos open the SBS viewer; motion photos are turned into an animated
+     * 3D SBS motion photo on the GPU and saved beside the original.
+     */
+    private fun openStereo(item: MediaItem) {
+        if (stereoMotionBusy) return
+        lifecycleScope.launch {
+            val motion = withContext(Dispatchers.IO) { MotionPhoto.isMotionPhoto(contentResolver, item.uri) }
+            if (!motion) {
+                startActivity(StereoViewerActivity.intent(this@MediaViewerActivity, item.uri))
+                return@launch
+            }
+            stereoMotionBusy = true
+            Toast.makeText(this@MediaViewerActivity, R.string.stereo_motion_working, Toast.LENGTH_SHORT).show()
+            val saved = withContext(Dispatchers.IO) {
+                val source = MotionPhoto.extractVideo(contentResolver, item.uri, cacheDir) ?: return@withContext null
+                val out = File(cacheDir, "sbs_motion_" + System.currentTimeMillis() + ".mp4")
+                try {
+                    if (!StereoVideoProcessor.process(source, out)) return@withContext null
+                    MotionPhoto.combine(contentResolver, null, out, stereo = true)
+                } catch (e: Exception) {
+                    null
+                } finally {
+                    source.delete()
+                    out.delete()
+                }
+            }
+            stereoMotionBusy = false
+            if (saved != null) {
+                Toast.makeText(this@MediaViewerActivity, R.string.stereo_motion_saved, Toast.LENGTH_SHORT).show()
+                load(saved)
+            } else {
+                Toast.makeText(this@MediaViewerActivity, R.string.stereo_motion_failed, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     /** (Re)loads the album and shows [start] (or the newest item if it is not found). */

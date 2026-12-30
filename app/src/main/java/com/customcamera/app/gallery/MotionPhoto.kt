@@ -25,12 +25,13 @@ object MotionPhoto {
      * Builds a single JPEG containing [cover] (or a frame extracted from [video]
      * when the cover is missing) followed by [video] and its XMP motion metadata.
      */
-    fun combine(resolver: ContentResolver, cover: File?, video: File): Uri {
+    fun combine(resolver: ContentResolver, cover: File?, video: File, stereo: Boolean = false): Uri {
         if (!video.isFile || video.length() < 1024) throw IllegalStateException("empty motion clip")
         val coverBytes = if (cover != null && cover.isFile && cover.length() > 0) cover.readBytes() else extractCoverJpeg(video)
         val videoBytes = video.readBytes()
         val combined = withXmp(coverBytes, videoBytes)
-        return MediaStoreHelper.publish(resolver, MediaStoreHelper.motionTarget(Date())) { it.write(combined) }
+        val target = if (stereo) MediaStoreHelper.stereoMotionTarget(Date()) else MediaStoreHelper.motionTarget(Date())
+        return MediaStoreHelper.publish(resolver, target) { it.write(combined) }
     }
 
     /** True when the JPEG at [uri] carries a readable appended MP4 clip. */
