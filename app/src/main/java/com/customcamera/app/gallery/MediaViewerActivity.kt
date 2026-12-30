@@ -4,10 +4,13 @@ import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Bundle
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.MediaController
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
@@ -297,6 +300,7 @@ class MediaViewerActivity : AppCompatActivity() {
             var job: Job? = null
             var motionJob: Job? = null
             var motionFile: File? = null
+            var videoView: VideoView? = null
             var isVideoItem = false
         }
 
@@ -309,7 +313,9 @@ class MediaViewerActivity : AppCompatActivity() {
             val item = items[position]
             val b = holder.binding
             bound += holder
-            b.video.isVisible = false
+            holder.job?.cancel()
+            holder.motionJob?.cancel()
+            resetVideo(holder)
             b.image.isVisible = true
             b.image.setImageDrawable(null)
             b.image.onSingleTap = { toggleChrome() }
@@ -317,11 +323,7 @@ class MediaViewerActivity : AppCompatActivity() {
             b.playButton.isVisible = item.isVideo
             b.image.contentDescription = item.displayName
             b.playButton.setOnClickListener { play(holder, item) }
-            holder.job?.cancel()
-            holder.motionJob?.cancel()
             holder.isVideoItem = item.isVideo
-            holder.motionFile?.delete()
-            holder.motionFile = null
             val maxPx = maxOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
             holder.job = lifecycleScope.launch {
                 val bitmap = if (item.isVideo) {
@@ -333,23 +335,41 @@ class MediaViewerActivity : AppCompatActivity() {
             }
         }
 
-        private fun play(holder: Holder, item: MediaItem) {
+        /** Fresh VideoView per playback avoids stale MediaPlayer state on repeated plays. */
+        private fun attachVideoView(holder: Holder): VideoView {
             val b = holder.binding
-            b.playButton.isVisible = false
+            val vv = VideoView(this@MediaViewerActivity)
+            val lp = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            )
+            b.videoHost.addView(vv, lp)
+            holder.videoView = vv
             b.image.isVisible = false
-            b.video.isVisible = true
-            val controller = MediaController(this@MediaViewerActivity).also { it.setAnchorView(b.video) }
-            b.video.setMediaController(controller)
-            b.video.setVideoURI(item.uri)
-            b.video.setOnCompletionListener { resetVideo(holder) }
-            b.video.setOnPreparedListener { it.start() }
+            b.playButton.isVisible = false
+            vv.setOnCompletionListener { resetVideo(holder) }
+            vv.setOnErrorListener { _, _, _ ->
+                resetVideo(holder)
+                Toast.makeText(this@MediaViewerActivity, R.string.motion_play_failed, Toast.LENGTH_SHORT).show()
+                true
+            }
+            return vv
+        }
+
+        private fun play(holder: Holder, item: MediaItem) {
+            resetVideo(holder)
+            val vv = attachVideoView(holder)
+            val controller = MediaController(this@MediaViewerActivity).also { it.setAnchorView(vv) }
+            vv.setMediaController(controller)
+            vv.setOnPreparedListener { it.start() }
+            vv.setVideoURI(item.uri)
         }
 
         /** Long-pressing a motion photo plays its embedded clip once, then returns to the still. */
         private fun playMotionPhoto(holder: Holder, item: MediaItem) {
             if (item.isVideo) return
-            val b = holder.binding
-            if (b.video.isVisible) {
+            if (holder.videoView != null) {
                 resetVideo(holder)
                 return
             }
@@ -358,27 +378,25 @@ class MediaViewerActivity : AppCompatActivity() {
                 val file = withContext(Dispatchers.IO) { MotionPhoto.extractVideo(contentResolver, item.uri, cacheDir) }
                     ?: return@launch
                 holder.motionFile = file
-                b.playButton.isVisible = false
-                b.image.isVisible = false
-                b.video.isVisible = true
-                b.video.setMediaController(null)
+                val vv = attachVideoView(holder)
                 // MediaPlayer cannot open app-private cache paths directly; serve via FileProvider.
                 val videoUri = FileProvider.getUriForFile(
                     this@MediaViewerActivity,
                     packageName + ".fileprovider",
                     file,
                 )
-                b.video.setVideoURI(videoUri)
-                b.video.setOnCompletionListener { resetVideo(holder) }
-                b.video.setOnPreparedListener { it.start() }
+                vv.setOnPreparedListener { it.start() }
+                vv.setVideoURI(videoUri)
             }
         }
 
         private fun resetVideo(holder: Holder) {
             val b = holder.binding
-            b.video.stopPlayback()
-            b.video.setMediaController(null)
-            b.video.isVisible = false
+            holder.videoView?.let { vv ->
+                runCatching { vv.stopPlayback() }
+                (vv.parent as? ViewGroup)?.removeView(vv)
+            }
+            holder.videoView = null
             b.image.isVisible = true
             b.playButton.isVisible = holder.isVideoItem
             holder.motionFile?.delete()
@@ -386,13 +404,13 @@ class MediaViewerActivity : AppCompatActivity() {
         }
 
         fun stopVideos() {
-            bound.filter { it.binding.video.isVisible }.forEach { resetVideo(it) }
+            bound.filter { it.videoView != null }.forEach { resetVideo(it) }
         }
 
         override fun onViewRecycled(holder: Holder) {
             holder.job?.cancel()
             holder.motionJob?.cancel()
-            if (holder.binding.video.isVisible) resetVideo(holder)
+            if (holder.videoView != null) resetVideo(holder)
             holder.motionFile?.delete()
             holder.motionFile = null
             bound -= holder

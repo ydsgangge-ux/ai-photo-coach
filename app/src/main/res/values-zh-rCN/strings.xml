@@ -15,6 +15,7 @@
     <string name="stereo_motion_saved">3D 动态照片已保存，长按播放</string>
     <string name="stereo_motion_failed">生成 3D 动态照片失败</string>
     <string name="stereo_motion_failed_detail">生成 3D 动态照片失败：%1$s</string>
+    <string name="motion_play_failed">无法播放这段动态照片</string>
     <string name="mode_dual">双摄</string>
     <string name="mode_pro">专业</string>
     <string name="mode_scan">扫描</string>

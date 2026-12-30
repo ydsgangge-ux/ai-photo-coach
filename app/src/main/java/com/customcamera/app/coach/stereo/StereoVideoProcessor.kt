@@ -117,8 +117,14 @@ object StereoVideoProcessor {
             stage("read clip") {
                 retriever.setDataSource(source.absolutePath)
             }
-            val rotation = runCatching {
+            val rotationMeta = runCatching {
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            }.getOrDefault(0)
+            val metaW = runCatching {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            }.getOrDefault(0)
+            val metaH = runCatching {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
             }.getOrDefault(0)
             val durationMs = runCatching {
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
@@ -130,6 +136,8 @@ object StereoVideoProcessor {
                     ?: retriever.frameAtTime
                     ?: throw IllegalStateException("decoder returned no frame")
             }
+            // Some devices return raw sensor frames, others already rotate them; avoid double rotation.
+            val rotation = effectiveRotation(rawFirst, metaW, metaH, rotationMeta)
             first = rotateIfNeeded(rawFirst, rotation)
             if (first.width <= 0 || first.height <= 0) throw StereoVideoException("invalid frame size")
 
@@ -274,6 +282,19 @@ object StereoVideoProcessor {
         throw e
     } catch (e: Exception) {
         throw StereoVideoException(name + ": " + (e.message ?: e.javaClass.simpleName), e)
+    }
+
+    private fun effectiveRotation(frame: Bitmap, metaW: Int, metaH: Int, metadataRotation: Int): Int {
+        val norm = ((metadataRotation % 360) + 360) % 360
+        if (norm == 0) return 0
+        if (norm == 180) return 180
+        // For 90/270, metadata width/height describe the encoded (raw) frame.
+        if (metaW > 0 && metaH > 0 && metaW != metaH) {
+            if (frame.width == metaW && frame.height == metaH) return norm
+            if (frame.width == metaH && frame.height == metaW) return 0
+        }
+        // Fallback: portrait recordings are raw landscape; an upright frame is already rotated.
+        return if (frame.width > frame.height) norm else 0
     }
 
     /** Hardware encoders generally require 16-pixel alignment. */
