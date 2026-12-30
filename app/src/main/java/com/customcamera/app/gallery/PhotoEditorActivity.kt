@@ -22,8 +22,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.customcamera.app.R
-import com.customcamera.app.coach.effects.BeautyEdit
-import com.customcamera.app.coach.effects.BeautyProcessor
 import com.customcamera.app.coach.effects.EffectLibrary
 import com.customcamera.app.coach.effects.LookEdit
 import com.customcamera.app.core.CropAspect
@@ -32,12 +30,7 @@ import com.customcamera.app.databinding.ActivityPhotoEditorBinding
 import com.google.android.material.chip.Chip
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.slider.Slider
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.EnumMap
 import kotlin.math.roundToInt
 
@@ -54,8 +47,6 @@ class PhotoEditorActivity : AppCompatActivity() {
     private val chips = EnumMap<CropAspect, Chip>(CropAspect::class.java)
     private val lookChips = mutableListOf<Chip>()
     private var previewSource: Bitmap? = null
-    private var previewBeautyBitmap: Bitmap? = null
-    private var beautyJob: Job? = null
 
     /** Confirms before throwing away a non-trivial edit; swallows Back while saving. */
     private val backGuard = object : OnBackPressedCallback(false) {
@@ -88,17 +79,13 @@ class PhotoEditorActivity : AppCompatActivity() {
         binding.resetButton.setOnClickListener {
             binding.cropView.reset()
             viewModel.look = LookEdit()
-            viewModel.beauty = BeautyEdit()
             applyLookToPreview()
-            syncBeautySliders()
-            renderBeautyPreview()
             syncControls(binding.cropView.edit)
         }
         buildAspectChips()
         buildLookChips()
         setupCompare()
         setupLookStrength()
-        setupBeauty()
 
         binding.cropView.edit = viewModel.edit
         binding.cropView.onEditChanged = { edit ->
@@ -233,21 +220,18 @@ class PhotoEditorActivity : AppCompatActivity() {
         }
     }
 
-    /** Hold to see the photo without its beauty retouch or color look. */
+    /** Hold to see the photo without its color look. */
     private fun setupCompare() {
         binding.compareButton.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    val source = previewSource ?: return@setOnTouchListener false
-                    beautyJob?.cancel()
-                    binding.cropView.setImage(source)
+                    previewSource ?: return@setOnTouchListener false
                     binding.cropView.showOriginal = true
                     v.isPressed = true
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     binding.cropView.showOriginal = false
-                    binding.cropView.setImage(previewBeautyBitmap ?: previewSource)
                     v.isPressed = false
                     if (event.actionMasked == MotionEvent.ACTION_UP) v.performClick()
                     true
@@ -257,80 +241,11 @@ class PhotoEditorActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupBeauty() {
-        binding.beautyPanel.isVisible = false
-        binding.beautyToggle.setOnClickListener {
-            val show = !binding.beautyPanel.isVisible
-            binding.beautyPanel.isVisible = show
-            binding.beautyToggle.setText(if (show) R.string.editor_beauty_hide else R.string.editor_beauty)
-        }
-        binding.beautyAutoButton.setOnClickListener {
-            viewModel.beauty = BeautyEdit.AUTO
-            syncBeautySliders()
-            renderBeautyPreview()
-            syncControls(binding.cropView.edit)
-        }
-        bindBeautySlider(binding.smoothSlider) { b, v -> b.copy(smooth = v) }
-        bindBeautySlider(binding.whitenSlider) { b, v -> b.copy(whiten = v) }
-        bindBeautySlider(binding.rosySlider) { b, v -> b.copy(rosy = v) }
-        syncBeautySliders()
-    }
-
-    private fun bindBeautySlider(slider: Slider, update: (BeautyEdit, Float) -> BeautyEdit) {
-        slider.addOnChangeListener { _, value, fromUser ->
-            if (!fromUser) return@addOnChangeListener
-            viewModel.beauty = update(viewModel.beauty, value / 100f)
-            renderBeautyPreview()
-            syncControls(binding.cropView.edit)
-        }
-    }
-
-    private fun syncBeautySliders() {
-        val b = viewModel.beauty
-        setBeautySlider(binding.smoothSlider, b.smooth)
-        setBeautySlider(binding.whitenSlider, b.whiten)
-        setBeautySlider(binding.rosySlider, b.rosy)
-    }
-
-    private fun setBeautySlider(slider: Slider, value: Float) {
-        val pct = (value * 100f).roundToInt().coerceIn(0, 100)
-        if (slider.value.toInt() != pct) slider.value = pct.toFloat()
-    }
-
-    /** Re-renders the preview bitmap with the current beauty settings (debounced while dragging). */
-    private fun renderBeautyPreview() {
-        val source = previewSource ?: return
-        val beauty = viewModel.beauty
-        beautyJob?.cancel()
-        if (beauty.changesNothing) {
-            showBeautyPreview(source)
-            return
-        }
-        beautyJob = lifecycleScope.launch {
-            delay(70)
-            val processed = withContext(Dispatchers.Default) { BeautyProcessor.apply(source, beauty) }
-            if (!isActive) {
-                if (processed !== source) processed.recycle()
-                return@launch
-            }
-            showBeautyPreview(processed)
-        }
-    }
-
-    private fun showBeautyPreview(bitmap: Bitmap) {
-        val previous = previewBeautyBitmap
-        binding.cropView.setImage(bitmap)
-        previewBeautyBitmap = if (bitmap === previewSource) null else bitmap
-        if (previous != null && previous !== previewBeautyBitmap && previous !== previewSource) {
-            previous.recycle()
-        }
-    }
-
     /** Reflects [edit] in the chips, Reset/Save enablement and the back guard. */
     private fun syncControls(edit: PhotoEdit) {
         chips[edit.aspect]?.takeUnless { it.isChecked }?.isChecked = true
         val saving = viewModel.saveState.value == PhotoEditorViewModel.SaveState.Saving
-        val lookChanged = !viewModel.look.changesNothing || !viewModel.beauty.changesNothing
+        val lookChanged = !viewModel.look.changesNothing
         val changed = !edit.isNoOp || edit.aspect != CropAspect.FREE || lookChanged
         binding.resetButton.isEnabled = changed && !saving
         binding.saveButton.isEnabled = (!edit.isNoOp || lookChanged) && binding.cropView.hasImage && !saving
@@ -343,8 +258,7 @@ class PhotoEditorActivity : AppCompatActivity() {
         when (preview) {
             is PhotoEditorViewModel.Preview.Ready -> {
                 previewSource = preview.bitmap
-                showBeautyPreview(preview.bitmap)
-                renderBeautyPreview()
+                binding.cropView.setImage(preview.bitmap)
                 applyLookToPreview()
                 syncControls(binding.cropView.edit)
             }
@@ -362,8 +276,6 @@ class PhotoEditorActivity : AppCompatActivity() {
         listOf(
             binding.rotateButton, binding.flipButton, binding.aspectChips, binding.cropView,
             binding.lookChips, binding.compareButton, binding.lookStrengthSlider,
-            binding.beautyToggle, binding.beautyAutoButton, binding.smoothSlider,
-            binding.whitenSlider, binding.rosySlider,
         ).forEach { it.isEnabled = !saving }
         syncControls(binding.cropView.edit)
         when (state) {

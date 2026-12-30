@@ -27,6 +27,16 @@ import com.customcamera.app.coach.model.Subject
 import com.customcamera.app.coach.model.SubjectKind
 import com.customcamera.app.coach.model.Suggestion
 import com.customcamera.app.coach.model.ViewSize
+import com.customcamera.app.coach.portrait.BackgroundKind
+import com.customcamera.app.coach.portrait.FillNeed
+import com.customcamera.app.coach.portrait.LensRole
+import com.customcamera.app.coach.portrait.LightDirection
+import com.customcamera.app.coach.portrait.PortraitAdvisor
+import com.customcamera.app.coach.portrait.PortraitCard
+import com.customcamera.app.coach.portrait.PortraitDecision
+import com.customcamera.app.coach.portrait.PortraitInput
+import com.customcamera.app.coach.portrait.PortraitShot
+import com.customcamera.app.coach.portrait.PortraitWarning
 import com.customcamera.app.coach.rules.RuleEngine
 import com.customcamera.app.coach.scene.FrameStats
 import com.customcamera.app.coach.scene.SceneClassifier
@@ -58,6 +68,8 @@ import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
+import kotlin.math.ceil
 import kotlin.math.tan
 
 /** Everything the viewfinder overlay needs to draw the live coach. */
@@ -76,6 +88,10 @@ data class CoachUiState(
     val style: ShootingStyle = ShootingStyles.AUTO,
     /** Rotating creative tip for the active style (or light advice). */
     val styleTip: String? = null,
+    /** Portrait framing the user asked for (full body / half body / close-up). */
+    val shotType: PortraitShot = PortraitShot.HALF,
+    /** Live lens + light recommendation while a face is in frame. */
+    val portraitCard: PortraitCard? = null,
     /** True while guiding towards a reference photo. */
     val matchActive: Boolean = false,
     /** Match closeness and per-part scores, null while the subject isn't in frame. */
@@ -183,6 +199,9 @@ class CoachEngine(context: Context) {
 
     @Volatile
     private var style: ShootingStyle = ShootingStyles.AUTO
+
+    @Volatile
+    private var shotType: PortraitShot = PortraitShot.HALF
     private var tipIndex = 0
     private var tipAtMs = 0L
 
@@ -221,6 +240,13 @@ class CoachEngine(context: Context) {
         tipIndex = 0
         tipAtMs = 0L
         _state.value = _state.value.copy(style = value)
+    }
+
+    /** Chooses the portrait framing the lens/light advice is based on. */
+    fun setShotType(value: PortraitShot) {
+        if (shotType == value) return
+        shotType = value
+        _state.value = _state.value.copy(shotType = value)
     }
 
     /** Starts guiding towards [reference]; null stops matching and returns to normal coaching. */
@@ -350,7 +376,7 @@ class CoachEngine(context: Context) {
         resetAiFields()
         tipIndex = 0
         tipAtMs = 0L
-        _state.value = CoachUiState(style = style, matchActive = matchCoach != null)
+        _state.value = CoachUiState(style = style, shotType = shotType, matchActive = matchCoach != null)
     }
 
     fun startTilt() = tilt.start()
@@ -461,6 +487,26 @@ class CoachEngine(context: Context) {
             val fps = fpsCounter.tick(now)
             val reference = matchReference
 
+            val faceBox = smoothed?.takeIf { it.kind == SubjectKind.FACE }?.box
+            val portraitDecision = faceBox?.let { box ->
+                val faceWidthFraction = box.width / vs.width
+                val effectiveFocal = PortraitAdvisor.BASE_FOCAL_MM * zoomRatio
+                val distance = PortraitAdvisor.estimateDistance(faceWidthFraction, effectiveFocal)
+                val background = PortraitAdvisor.backgroundOf(stats, scene)
+                val light = PortraitAdvisor.lightOf(stats, scene)
+                PortraitAdvisor.advise(
+                    PortraitInput(
+                        shot = shotType,
+                        distanceMeters = distance,
+                        currentZoom = zoomRatio,
+                        minZoom = minZoomRatio,
+                        maxZoom = maxZoomRatio,
+                        background = background,
+                        light = light,
+                    ),
+                )
+            }
+
             // AI arrow progress and idea step checks run on the same facts.
             aiMoveTracker?.let { tracker ->
                 val focalPx = vs.width / (2f * tan(Math.toRadians((TuningParams.PAN_FALLBACK_FOV_DEG / 2f).toDouble())).toFloat())
@@ -494,6 +540,8 @@ class CoachEngine(context: Context) {
                 fps = fps,
                 style = style,
                 styleTip = creativeTip(now, stats),
+                shotType = shotType,
+                portraitCard = portraitDecision?.let(::portraitCard),
                 matchActive = match != null,
                 matchScore = matchState?.score,
                 matchMatched = matchState?.matched ?: false,
@@ -528,6 +576,75 @@ class CoachEngine(context: Context) {
             aiStepNoneSinceMs = 0L
             aiStepChecker = StepChecker(idea.steps[next].check)
         }
+    }
+
+    /** Turns the pure portrait decision into localized text for the overlay card. */
+    private fun portraitCard(d: PortraitDecision): PortraitCard {
+        val shot = appContext.getString(
+            when (d.shot) {
+                PortraitShot.FULL -> R.string.portrait_shot_full
+                PortraitShot.HALF -> R.string.portrait_shot_half
+                PortraitShot.CLOSEUP -> R.string.portrait_shot_closeup
+            },
+        )
+        val role = appContext.getString(
+            when (d.recommendedRole) {
+                LensRole.ULTRA_WIDE -> R.string.portrait_role_ultra
+                LensRole.MAIN -> R.string.portrait_role_main
+                LensRole.TELE_2X -> R.string.portrait_role_2x
+                LensRole.TELE_3X -> R.string.portrait_role_3x
+                LensRole.TELE_5X -> R.string.portrait_role_5x
+            },
+        )
+        val background = appContext.getString(
+            when (d.background) {
+                BackgroundKind.CLEAN -> R.string.portrait_bg_clean
+                BackgroundKind.BUSY -> R.string.portrait_bg_busy
+                BackgroundKind.SCENIC -> R.string.portrait_bg_scenic
+                BackgroundKind.DARK -> R.string.portrait_bg_dark
+            },
+        )
+        val light = appContext.getString(
+            when (d.light) {
+                LightDirection.SOFT -> R.string.portrait_light_soft
+                LightDirection.SIDE_LEFT -> R.string.portrait_light_side_left
+                LightDirection.SIDE_RIGHT -> R.string.portrait_light_side_right
+                LightDirection.TOP -> R.string.portrait_light_top
+                LightDirection.BACKLIT -> R.string.portrait_light_backlit
+                LightDirection.DARK -> R.string.portrait_light_dark
+                LightDirection.BRIGHT -> R.string.portrait_light_bright
+            },
+        )
+        val fill = appContext.getString(
+            when (d.fill) {
+                FillNeed.NONE -> if (d.light == LightDirection.BRIGHT) R.string.portrait_fill_bright else R.string.portrait_fill_none
+                FillNeed.SOFT -> R.string.portrait_fill_soft
+                FillNeed.STRONG -> R.string.portrait_fill_strong
+            },
+        )
+        val distance = d.distanceMeters?.let {
+            appContext.getString(R.string.portrait_distance, String.format(Locale.US, "%.1f", it))
+        }
+        val detail = listOfNotNull(distance, background).joinToString(" · ")
+        val action = when {
+            d.needsSwitch && d.stepBackMeters != null -> appContext.getString(
+                R.string.portrait_action_step_back,
+                role,
+                ceil(d.stepBackMeters / 0.6f).toInt().coerceAtLeast(1),
+            )
+            d.needsSwitch -> appContext.getString(R.string.portrait_action_switch, role)
+            d.warning == PortraitWarning.WIDE_CLOSEUP -> appContext.getString(R.string.portrait_warn_wide_closeup)
+            d.warning == PortraitWarning.ULTRA_WIDE_EDGE -> appContext.getString(R.string.portrait_warn_ultra_wide)
+            else -> appContext.getString(R.string.portrait_action_ok)
+        }
+        return PortraitCard(
+            title = appContext.getString(R.string.portrait_title, shot, role),
+            detail = detail,
+            lightLine = appContext.getString(R.string.portrait_light_line, light, fill),
+            action = action,
+            recommendedZoom = d.recommendedZoom,
+            needsSwitch = d.needsSwitch,
+        )
     }
 
     /** Contextual light advice when light is poor, otherwise a rotating tip for the active style. */

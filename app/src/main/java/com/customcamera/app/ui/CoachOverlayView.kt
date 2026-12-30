@@ -22,6 +22,7 @@ import com.customcamera.app.coach.model.LightIssue
 import com.customcamera.app.coach.model.PortraitIssue
 import com.customcamera.app.coach.model.Pt
 import com.customcamera.app.coach.model.Suggestion
+import com.customcamera.app.coach.portrait.PortraitCard
 import com.customcamera.app.coach.scene.SceneCondition
 import com.customcamera.app.coach.score.ScorePart
 import com.customcamera.app.coach.style.ShootingStyle
@@ -142,6 +143,17 @@ class CoachOverlayView @JvmOverloads constructor(
         style = Paint.Style.FILL
         color = Color.argb(185, 0, 0, 0)
     }
+    private val cardTitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = dp(12f)
+        color = accent
+        textAlign = Paint.Align.LEFT
+        isFakeBoldText = true
+    }
+    private val cardTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = dp(11f)
+        color = Color.argb(235, 255, 255, 255)
+        textAlign = Paint.Align.LEFT
+    }
     private val ghostPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
         alpha = 64
     }
@@ -205,6 +217,7 @@ class CoachOverlayView @JvmOverloads constructor(
         if (!state.matchActive && (state.scene != SceneCondition.EVERYDAY || state.suggestedLook != null)) {
             drawScenePill(canvas, state.scene, state.suggestedLook)
         }
+        if (!state.matchActive) state.portraitCard?.let { drawPortraitCard(canvas, it) }
         if (state.matchActive) {
             drawMatchScore(canvas, state.matchScore, state.matchMatched)
         } else if (score != null && box != null) {
@@ -593,6 +606,38 @@ class CoachOverlayView @JvmOverloads constructor(
         hudPaint.color = Color.argb(240, 255, 255, 255)
         canvas.drawText(text, rect.left + padH, rect.centerY() - (hudPaint.descent() + hudPaint.ascent()) / 2f, hudPaint)
         hudPaint.textSize = dp(12f)
+    }
+
+    /** Live portrait lens + light recommendation under the scene pill. */
+    private fun drawPortraitCard(canvas: Canvas, card: PortraitCard) {
+        val left = dp(14f)
+        val top = dp(146f)
+        val cardW = min(width - dp(28f), dp(330f))
+        val pad = dp(10f)
+        val innerW = cardW - pad * 2f
+        val lines = ArrayList<Pair<String, Paint>>(8)
+        wrapText(card.title, cardTitlePaint, innerW, 2).forEach { lines += it to cardTitlePaint }
+        if (card.detail.isNotBlank()) {
+            wrapText(card.detail, cardTextPaint, innerW, 2).forEach { lines += it to cardTextPaint }
+        }
+        if (card.lightLine.isNotBlank()) {
+            wrapText(card.lightLine, cardTextPaint, innerW, 2).forEach { lines += it to cardTextPaint }
+        }
+        card.action?.takeIf { it.isNotBlank() }?.let { action ->
+            wrapText(action, cardTextPaint, innerW, 2).forEach { lines += it to cardTextPaint }
+        }
+        if (lines.isEmpty()) return
+        val lineGap = dp(4f)
+        var cardH = pad * 2f
+        lines.forEach { (_, paint) -> cardH += paint.textSize + lineGap }
+        cardH -= lineGap
+        rect.set(left, top, left + cardW, top + cardH)
+        canvas.drawRoundRect(rect, dp(10f), dp(10f), pillPaint)
+        var y = top + pad
+        lines.forEach { (line, paint) ->
+            canvas.drawText(line, left + pad, y - paint.ascent(), paint)
+            y += paint.textSize + lineGap
+        }
     }
 
     private fun drawSubjectBox(

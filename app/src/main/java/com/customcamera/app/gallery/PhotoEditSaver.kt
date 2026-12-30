@@ -8,8 +8,6 @@ import android.net.Uri
 import android.provider.MediaStore
 import androidx.annotation.WorkerThread
 import androidx.exifinterface.media.ExifInterface
-import com.customcamera.app.coach.effects.BeautyEdit
-import com.customcamera.app.coach.effects.BeautyProcessor
 import com.customcamera.app.coach.effects.EffectBaker
 import com.customcamera.app.coach.effects.LookEdit
 import com.customcamera.app.core.CropMath
@@ -54,7 +52,7 @@ class PhotoEditSaver(context: Context) {
 
     /** Saves [edit] and [look] of [source] and returns the new item's Uri. Throws on failure. */
     @WorkerThread
-    fun save(source: Uri, edit: PhotoEdit, look: LookEdit = LookEdit(), beauty: BeautyEdit = BeautyEdit()): Uri {
+    fun save(source: Uri, edit: PhotoEdit, look: LookEdit = LookEdit()): Uri {
         val decoded = BitmapDecoding.decodeFullResolution(resolver, source, maxPixels = pixelBudget())
             ?: throw IOException("Cannot decode $source")
         val cropped = try {
@@ -65,15 +63,10 @@ class PhotoEditSaver(context: Context) {
         }
         // createBitmap hands back its input when nothing changes; only free a real copy.
         if (cropped !== decoded) decoded.recycle()
-        val beautified = if (beauty.changesNothing) {
+        val rendered = if (look.changesNothing) {
             cropped
         } else {
-            BeautyProcessor.apply(cropped, beauty).also { if (it !== cropped) cropped.recycle() }
-        }
-        val rendered = if (look.changesNothing) {
-            beautified
-        } else {
-            EffectBaker.render(beautified, look.matrix).also { beautified.recycle() }
+            EffectBaker.render(cropped, look.matrix).also { cropped.recycle() }
         }
         val temp = File.createTempFile("edit", ".jpg", File(appContext.cacheDir, TEMP_DIR).apply { mkdirs() })
         val width = rendered.width

@@ -102,13 +102,6 @@
                         android:contentDescription="@string/cd_editor_compare"
                         android:text="@string/editor_compare" />
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/beautyToggle"
-                        style="@style/Widget.CustomCamera.EditorAction"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:contentDescription="@string/cd_editor_beauty_toggle"
-                        android:text="@string/editor_beauty" />
 
                     <LinearLayout
                         android:id="@+id/lookStrengthRow"
@@ -138,116 +131,6 @@
                             app:labelBehavior="gone" />
                     </LinearLayout>
 
-                    <LinearLayout
-                        android:id="@+id/beautyPanel"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:paddingStart="@dimen/screen_margin"
-                        android:paddingEnd="@dimen/screen_margin"
-                        android:visibility="gone">
-
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                    <TextView
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:text="@string/editor_beauty"
-                                android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
-                                android:textColor="@color/on_surface_variant" />
-
-                    <com.google.android.material.button.MaterialButton
-                                android:id="@+id/beautyAutoButton"
-                        style="@style/Widget.CustomCamera.EditorAction"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:contentDescription="@string/cd_editor_beauty_auto"
-                                android:text="@string/editor_beauty_auto" />
-                </LinearLayout>
-
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                    <TextView
-                                android:layout_width="56dp"
-                                android:layout_height="wrap_content"
-                                android:text="@string/editor_beauty_smooth"
-                                android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
-                                android:textColor="@color/on_surface_variant" />
-
-                    <com.google.android.material.slider.Slider
-                                android:id="@+id/smoothSlider"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:contentDescription="@string/cd_editor_beauty_smooth"
-                                android:stepSize="5"
-                                android:value="0"
-                                android:valueFrom="0"
-                                android:valueTo="100"
-                        app:labelBehavior="gone" />
-                </LinearLayout>
-
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                    <TextView
-                                android:layout_width="56dp"
-                                android:layout_height="wrap_content"
-                                android:text="@string/editor_beauty_whiten"
-                                android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
-                                android:textColor="@color/on_surface_variant" />
-
-                    <com.google.android.material.slider.Slider
-                                android:id="@+id/whitenSlider"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:contentDescription="@string/cd_editor_beauty_whiten"
-                                android:stepSize="5"
-                                android:value="0"
-                                android:valueFrom="0"
-                                android:valueTo="100"
-                        app:labelBehavior="gone" />
-                </LinearLayout>
-
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                    <TextView
-                                android:layout_width="56dp"
-                                android:layout_height="wrap_content"
-                                android:text="@string/editor_beauty_rosy"
-                                android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
-                                android:textColor="@color/on_surface_variant" />
-
-                    <com.google.android.material.slider.Slider
-                                android:id="@+id/rosySlider"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:contentDescription="@string/cd_editor_beauty_rosy"
-                                android:stepSize="5"
-                                android:value="0"
-                                android:valueFrom="0"
-                                android:valueTo="100"
-                        app:labelBehavior="gone" />
-                </LinearLayout>
-            </LinearLayout>
 
                     <com.google.android.material.chip.ChipGroup
                         android:id="@+id/aspectChips"

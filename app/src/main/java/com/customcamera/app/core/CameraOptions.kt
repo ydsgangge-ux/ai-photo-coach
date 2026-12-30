@@ -25,6 +25,10 @@ enum class CaptureMode(val key: String, val extensionMode: Int?) {
     /** Bokeh/portrait extension. Only listed when the device supports it. */
     PORTRAIT("portrait", ExtensionIds.BOKEH),
     PHOTO("photo", null),
+
+    /** Short 1.5 s clip + still frame, saved as one Motion Photo JPEG. */
+    MOTION("motion", null),
+
     VIDEO("video", null),
 
     /**
@@ -42,7 +46,10 @@ enum class CaptureMode(val key: String, val extensionMode: Int?) {
     /** Modes whose shutter records video. */
     val isVideo: Boolean get() = this == VIDEO || this == DUAL
 
-    val isPhotoLike: Boolean get() = !isVideo && this != SCAN
+    /** Motion photo: records a short clip alongside a still, but is presented as a photo mode. */
+    val isMotion: Boolean get() = this == MOTION
+
+    val isPhotoLike: Boolean get() = !isVideo && this != SCAN && this != MOTION
     val usesExtension: Boolean get() = extensionMode != null
 
     /** Modes whose flash button controls a continuous torch instead of a capture flash. */

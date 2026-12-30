@@ -200,6 +200,29 @@
                 android:orientation="horizontal" />
         </HorizontalScrollView>
 
+        <!-- Portrait framing (full / half / close-up) for lens + light advice. -->
+        <HorizontalScrollView
+            android:id="@+id/portraitScroll"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:clipToPadding="false"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:scrollbars="none"
+            android:visibility="gone"
+            app:layout_constraintEnd_toEndOf="parent"
+            app:layout_constraintStart_toStartOf="parent"
+            app:layout_constraintTop_toBottomOf="@id/styleScroll"
+            tools:visibility="visible">
+
+            <LinearLayout
+                android:id="@+id/portraitRow"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
+
         <LinearLayout
             android:id="@+id/recordingChip"
             android:layout_width="wrap_content"
@@ -327,14 +350,28 @@
             app:layout_constraintWidth_max="@dimen/panel_max_width">
 
             <LinearLayout
-                android:id="@+id/zoomBar"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_gravity="center_horizontal|bottom"
-                android:background="@drawable/bg_pill_scrim"
-                android:gravity="center"
-                android:orientation="horizontal"
-                android:padding="4dp" />
+                android:gravity="center_horizontal"
+                android:orientation="vertical">
+
+                <com.customcamera.app.ui.ZoomWheelView
+                    android:id="@+id/zoomWheel"
+                    android:layout_width="240dp"
+                    android:layout_height="52dp"
+                    android:layout_marginBottom="4dp"
+                    android:visibility="gone" />
+
+                <LinearLayout
+                    android:id="@+id/zoomBar"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_pill_scrim"
+                    android:gravity="center"
+                    android:orientation="horizontal"
+                    android:padding="4dp" />
+            </LinearLayout>
 
             <include
                 android:id="@+id/proPanel"

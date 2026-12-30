@@ -2,6 +2,12 @@
 <menu xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
     <item
+        android:id="@+id/action_stereo"
+        android:icon="@drawable/ic_stereo"
+        android:title="@string/viewer_stereo"
+        app:iconTint="@color/white"
+        app:showAsAction="always" />
+    <item
         android:id="@+id/action_gallery"
         android:icon="@drawable/ic_gallery"
         android:title="@string/gallery_title"

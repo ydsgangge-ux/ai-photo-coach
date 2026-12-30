@@ -7,7 +7,6 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
-import com.customcamera.app.coach.effects.BeautyEdit
 import com.customcamera.app.coach.effects.EffectLibrary
 import com.customcamera.app.coach.effects.LookEdit
 import com.customcamera.app.core.CropAspect
@@ -81,19 +80,6 @@ class PhotoEditorViewModel(
             state[KEY_LOOK_STRENGTH] = value.strength
         }
 
-    /** Skin retouching applied before the color look, persisted with the edit. */
-    var beauty: BeautyEdit
-        get() = BeautyEdit(
-            smooth = state[KEY_BEAUTY_SMOOTH] ?: 0f,
-            whiten = state[KEY_BEAUTY_WHITEN] ?: 0f,
-            rosy = state[KEY_BEAUTY_ROSY] ?: 0f,
-        )
-        set(value) {
-            state[KEY_BEAUTY_SMOOTH] = value.smooth
-            state[KEY_BEAUTY_WHITEN] = value.whiten
-            state[KEY_BEAUTY_ROSY] = value.rosy
-        }
-
     /** Decodes a screen-sized preview of [uri] once; later calls (after rotation) are no-ops. */
     fun load(uri: Uri, maxDimension: Int) {
         if (source != null) return
@@ -113,10 +99,9 @@ class PhotoEditorViewModel(
         _saveState.value = SaveState.Saving
         val snapshot = edit
         val lookSnapshot = look
-        val beautySnapshot = beauty
         viewModelScope.launch {
             _saveState.value = try {
-                SaveState.Saved(withContext(Dispatchers.IO) { saver.save(uri, snapshot, lookSnapshot, beautySnapshot) })
+                SaveState.Saved(withContext(Dispatchers.IO) { saver.save(uri, snapshot, lookSnapshot) })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: OutOfMemoryError) {
@@ -144,8 +129,5 @@ class PhotoEditorViewModel(
         const val KEY_ASPECT = "edit_aspect"
         const val KEY_LOOK_ID = "edit_look_id"
         const val KEY_LOOK_STRENGTH = "edit_look_strength"
-        const val KEY_BEAUTY_SMOOTH = "edit_beauty_smooth"
-        const val KEY_BEAUTY_WHITEN = "edit_beauty_whiten"
-        const val KEY_BEAUTY_ROSY = "edit_beauty_rosy"
     }
 }

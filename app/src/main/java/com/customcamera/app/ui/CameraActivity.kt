@@ -64,6 +64,7 @@ import com.customcamera.app.coach.match.MatchReferenceLoader
 import com.customcamera.app.coach.match.ReferencePreset
 import com.customcamera.app.coach.match.ReferencePresets
 import com.customcamera.app.coach.model.Suggestion
+import com.customcamera.app.coach.portrait.PortraitShot
 import com.customcamera.app.coach.score.ScorePart
 import com.customcamera.app.coach.style.ShootingStyle
 import com.customcamera.app.coach.style.ShootingStyles
@@ -82,6 +83,7 @@ import com.customcamera.app.core.ZoomMath
 import com.customcamera.app.databinding.ActivityCameraBinding
 import com.customcamera.app.gallery.MediaRepository
 import com.customcamera.app.gallery.MediaViewerActivity
+import com.customcamera.app.gallery.MotionPhoto
 import com.customcamera.app.scan.ScanActions
 import com.customcamera.app.settings.AppLanguage
 import com.customcamera.app.settings.AppSettings
@@ -136,6 +138,8 @@ class CameraActivity : AppCompatActivity() {
     private var matchChip: TextView? = null
     private var matchExitChip: TextView? = null
     private val styleChips = mutableListOf<TextView>()
+    private val portraitChips = mutableMapOf<PortraitShot, TextView>()
+    private var lensApplyChip: TextView? = null
     private var lastMatchEvAt = 0L
     private val burstUris = mutableListOf<Uri>()
     private var burstActive = false
@@ -151,6 +155,13 @@ class CameraActivity : AppCompatActivity() {
     private var countdownJob: Job? = null
     private var liveLabelJob: Job? = null
     private var captureBusy = false
+    private var motionBusy = false
+    private var motionCombining = false
+    private var motionVideoReady = false
+    private var motionDiscardVideo = false
+    private var motionJob: Job? = null
+    private var motionCover: File? = null
+    private var motionVideo: File? = null
     private var currentScan: ScanContent? = null
     private var lastCaptureUri: Uri? = null
     private var reviewFile: File? = null
@@ -261,6 +272,7 @@ class CameraActivity : AppCompatActivity() {
 
     override fun onPause() {
         cancelCountdown()
+        if (motionBusy) failMotionCapture()
         controller.coach.stopTilt()
         controller.stopBurst()
         location.stop()
@@ -271,6 +283,14 @@ class CameraActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        motionJob?.cancel()
+        if (motionBusy) {
+            if (controller.isRecording) {
+                motionDiscardVideo = true
+                controller.stopRecording()
+            }
+            cleanupMotionFiles()
+        }
         settings.unregisterListener(prefListener)
         orientationListener.disable()
         binding.root.removeCallbacks(deferredIconTurn)
@@ -419,6 +439,11 @@ class CameraActivity : AppCompatActivity() {
         binding.coachButton.setOnClickListener { toggleCoach() }
         binding.lensButton.setOnClickListener { showLensPicker() }
         binding.flipButton.setOnLongClickListener { showLensPicker(); true }
+        binding.zoomWheel.onZoomChanged = { ratio -> controller.setZoomRatio(ratio) }
+        binding.zoomWheel.onZoomFinished = { ratio ->
+            controller.setZoomRatio(ratio)
+            feedback.haptic(binding.zoomWheel, settings.haptics)
+        }
         binding.pauseButton.setOnClickListener {
             if (controller.state.value.recording == RecordingStatus.PAUSED) controller.resumeRecording() else controller.pauseRecording()
         }
@@ -770,7 +795,7 @@ class CameraActivity : AppCompatActivity() {
         )
         binding.timerButton.iconTint = ContextCompat.getColorStateList(this, if (timer == TimerOption.OFF) R.color.white else R.color.accent)
 
-        binding.aspectButton.isVisible = mode != CaptureMode.SCAN && !recording
+        binding.aspectButton.isVisible = mode != CaptureMode.SCAN && mode != CaptureMode.MOTION && !recording
         binding.aspectButton.text = when {
             // Concurrent streams top out below 4K; the controller records DUAL at most at FHD.
             mode == CaptureMode.DUAL && settings.videoQuality == VideoQualityOption.UHD -> VideoQualityOption.FHD.label
@@ -801,7 +826,10 @@ class CameraActivity : AppCompatActivity() {
     private fun renderZoom(state: CameraState) {
         val showBar = state.mode != CaptureMode.PRO && state.mode != CaptureMode.SCAN && state.maxZoom > state.minZoom
         binding.zoomBar.isVisible = showBar
+        binding.zoomWheel.isVisible = showBar
         if (!showBar) return
+        binding.zoomWheel.setRange(state.minZoom, state.maxZoom)
+        binding.zoomWheel.setZoom(state.zoomRatio)
         // Front cameras only offer digital zoom; chips beyond 2x are noise there (pinch still reaches max).
         val chipMax = if (state.isFront) min(state.maxZoom, FRONT_ZOOM_CHIP_MAX) else state.maxZoom
         val presets = ZoomMath.presets(state.minZoom, chipMax)
@@ -845,7 +873,7 @@ class CameraActivity : AppCompatActivity() {
             TimeFormat.recording(state.recordingNanos)
         }
         binding.recordingDot.alpha = if (state.recording == RecordingStatus.PAUSED) 0.4f else 1f
-        binding.pauseButton.isVisible = recording
+        binding.pauseButton.isVisible = recording && state.mode != CaptureMode.MOTION
         binding.snapshotButton.isVisible = recording && state.mode == CaptureMode.VIDEO && state.snapshotAvailable &&
             launchMode == LaunchMode.NORMAL
         binding.thumbnail.isVisible = !recording && launchMode == LaunchMode.NORMAL && !secureLaunch
@@ -865,7 +893,7 @@ class CameraActivity : AppCompatActivity() {
         val w = binding.root.width
         val h = binding.root.height
         if (w == 0 || h == 0) return
-        val longOverShort = if (state.mode.isVideo) 16f / 9f else state.aspect.heightOverWidth
+        val longOverShort = if (state.mode.isVideo || state.mode == CaptureMode.MOTION) 16f / 9f else state.aspect.heightOverWidth
         val rtl = binding.root.layoutDirection == View.LAYOUT_DIRECTION_RTL
         val railInset = if (rtl) binding.controls.paddingLeft else binding.controls.paddingRight
         val box = ViewfinderGeometry.preview(
@@ -1241,6 +1269,45 @@ class CameraActivity : AppCompatActivity() {
             styleChips += chip
             binding.styleRow.addView(chip)
         }
+        buildPortraitRow()
+        renderStyleRow(controller.state.value)
+    }
+
+    private fun buildPortraitRow() {
+        binding.portraitRow.removeAllViews()
+        portraitChips.clear()
+        val current = settings.portraitShot
+        controller.coach.setShotType(current)
+        PortraitShot.entries.forEach { shot ->
+            val chip = styleChip(getString(portraitShotLabel(shot))) { selectPortraitShot(shot) }
+            portraitChips[shot] = chip
+            binding.portraitRow.addView(chip)
+        }
+        lensApplyChip = styleChip(getString(R.string.portrait_apply_lens, "2x")) {
+            val zoom = lastCoachState?.portraitCard?.takeIf { it.needsSwitch }?.recommendedZoom ?: return@styleChip
+            controller.setZoomRatio(zoom)
+            Toast.makeText(
+                this,
+                getString(R.string.portrait_apply_toast, ZoomMath.format(zoom)),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }.also {
+            it.isVisible = false
+            binding.portraitRow.addView(it)
+        }
+    }
+
+    private fun portraitShotLabel(shot: PortraitShot): Int = when (shot) {
+        PortraitShot.FULL -> R.string.portrait_shot_full
+        PortraitShot.HALF -> R.string.portrait_shot_half
+        PortraitShot.CLOSEUP -> R.string.portrait_shot_closeup
+    }
+
+    private fun selectPortraitShot(shot: PortraitShot) {
+        if (settings.portraitShot == shot) return
+        settings.portraitShot = shot
+        controller.coach.setShotType(shot)
+        Toast.makeText(this, getString(R.string.portrait_shot_toast, getString(portraitShotLabel(shot))), Toast.LENGTH_SHORT).show()
         renderStyleRow(controller.state.value)
     }
 
@@ -1266,7 +1333,24 @@ class CameraActivity : AppCompatActivity() {
         val show = settings.coachEnabled && !recording &&
             (mode == CaptureMode.PHOTO || mode == CaptureMode.PRO)
         binding.styleScroll.isVisible = show
+        binding.portraitScroll.isVisible = show
         if (!show) return
+        val shot = settings.portraitShot
+        portraitChips.forEach { (type, chip) ->
+            val selected = type == shot
+            chip.isSelected = selected
+            chip.alpha = if (selected) 1f else 0.72f
+        }
+        lensApplyChip?.let { chip ->
+            val card = lastCoachState?.portraitCard
+            val recommend = card != null && card.needsSwitch
+            chip.isVisible = recommend
+            if (recommend) {
+                chip.text = getString(R.string.portrait_apply_lens, ZoomMath.format(card.recommendedZoom))
+                chip.isSelected = true
+                chip.alpha = 1f
+            }
+        }
         val matchActive = matchThumb != null || lastCoachState?.matchActive == true
         matchChip?.let { chip ->
             chip.text = getString(if (matchActive) R.string.coach_match_change else R.string.coach_match_chip)
@@ -1327,6 +1411,7 @@ class CameraActivity : AppCompatActivity() {
             CaptureMode.NIGHT -> R.string.mode_night
             CaptureMode.PORTRAIT -> R.string.mode_portrait
             CaptureMode.PHOTO -> R.string.mode_photo
+            CaptureMode.MOTION -> R.string.mode_motion
             CaptureMode.VIDEO -> R.string.mode_video
             CaptureMode.DUAL -> R.string.mode_dual
             CaptureMode.PRO -> R.string.mode_pro
@@ -1370,11 +1455,23 @@ class CameraActivity : AppCompatActivity() {
             }
             is CameraEvent.VideoSaved -> {
                 feedback.recordingStopped(settings.shutterSound)
-                if (launchMode == LaunchMode.VIDEO_CAPTURE) deliverVideoResult(event.uri) else onMediaSaved(event.uri, isVideo = true)
+                when {
+                    motionDiscardVideo -> motionDiscardVideo = false
+                    motionBusy -> {
+                        motionVideoReady = true
+                        maybeCompleteMotion()
+                    }
+                    launchMode == LaunchMode.VIDEO_CAPTURE -> deliverVideoResult(event.uri)
+                    else -> onMediaSaved(event.uri, isVideo = true)
+                }
             }
             is CameraEvent.Error -> {
-                setCaptureBusy(false)
-                Toast.makeText(this, event.message, Toast.LENGTH_LONG).show()
+                if (motionBusy) {
+                    failMotionCapture()
+                } else {
+                    setCaptureBusy(false)
+                    Toast.makeText(this, event.message, Toast.LENGTH_LONG).show()
+                }
             }
             is CameraEvent.FocusResult -> binding.focusIndicator.onFocusResult(event.success)
             is CameraEvent.BarcodesDetected -> onBarcodes(event)
@@ -1416,7 +1513,7 @@ class CameraActivity : AppCompatActivity() {
 
     private fun onShutter() {
         val st = controller.state.value
-        if (!st.ready || binding.reviewPanel.isVisible) return
+        if (!st.ready || binding.reviewPanel.isVisible || motionBusy) return
         when {
             st.mode == CaptureMode.SCAN -> Unit
             st.recording != RecordingStatus.IDLE -> controller.stopRecording()
@@ -1428,7 +1525,90 @@ class CameraActivity : AppCompatActivity() {
     }
 
     private fun trigger(mode: CaptureMode) {
-        if (mode.isVideo) startRecordingFlow() else capturePhoto()
+        when {
+            mode == CaptureMode.MOTION -> startMotionCapture()
+            mode.isVideo -> startRecordingFlow()
+            else -> capturePhoto()
+        }
+    }
+
+    /**
+     * Motion photo: records a ~1.5 s clip into a private file and grabs a cover
+     * still while it records, then combines both into one Motion Photo JPEG.
+     */
+    private fun startMotionCapture() {
+        val st = controller.state.value
+        if (!st.ready || motionBusy || captureBusy || launchMode != LaunchMode.NORMAL) return
+        val dir = File(cacheDir, "motion").apply { mkdirs() }
+        val stamp = System.currentTimeMillis()
+        val cover = File(dir, "cover_$stamp.jpg")
+        val video = File(dir, "clip_$stamp.mp4")
+        motionCover = cover
+        motionVideo = video
+        motionBusy = true
+        motionCombining = false
+        motionVideoReady = false
+        motionDiscardVideo = false
+        setCaptureBusy(true)
+        binding.statusText.setText(R.string.motion_capturing)
+        binding.statusText.isVisible = true
+        feedback.shutter(settings.shutterSound)
+        feedback.haptic(binding.shutterButton, settings.haptics)
+        blinkShutter()
+        controller.startRecordingToFile(video, withAudio = false)
+        motionJob = lifecycleScope.launch {
+            delay(MOTION_COVER_DELAY_MS)
+            if (motionBusy) controller.captureFrameToFile(cover) { _ -> }
+            delay(MOTION_CAPTURE_MS)
+            if (motionBusy) controller.stopRecording()
+            delay(MOTION_FINISH_TIMEOUT_MS)
+            if (motionBusy) failMotionCapture()
+        }
+    }
+
+    private fun maybeCompleteMotion() {
+        if (!motionBusy || motionCombining || !motionVideoReady) return
+        motionCombining = true
+        motionJob?.cancel()
+        val cover = motionCover
+        val video = motionVideo
+        lifecycleScope.launch {
+            val uri = withContext(Dispatchers.IO) {
+                runCatching { if (video != null) MotionPhoto.combine(contentResolver, cover, video) else null }.getOrNull()
+            }
+            if (uri != null) {
+                motionBusy = false
+                motionCombining = false
+                setCaptureBusy(false)
+                cleanupMotionFiles()
+                onMediaSaved(uri, isVideo = false)
+                Toast.makeText(this@CameraActivity, R.string.motion_saved, Toast.LENGTH_SHORT).show()
+            } else {
+                failMotionCapture()
+            }
+        }
+    }
+
+    private fun failMotionCapture() {
+        if (!motionBusy) return
+        motionJob?.cancel()
+        motionJob = null
+        motionBusy = false
+        motionCombining = false
+        if (controller.isRecording) {
+            motionDiscardVideo = true
+            controller.stopRecording()
+        }
+        setCaptureBusy(false)
+        cleanupMotionFiles()
+        Toast.makeText(this, R.string.motion_failed, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun cleanupMotionFiles() {
+        motionCover?.delete()
+        motionVideo?.delete()
+        motionCover = null
+        motionVideo = null
     }
 
     private fun capturePhoto() {
@@ -1453,7 +1633,7 @@ class CameraActivity : AppCompatActivity() {
     private fun startBurst(): Boolean {
         val st = controller.state.value
         if (!binding.shutterButton.touchHeld) return false
-        if (launchMode != LaunchMode.NORMAL || settings.timer != TimerOption.OFF || captureBusy || !st.ready) return false
+        if (launchMode != LaunchMode.NORMAL || settings.timer != TimerOption.OFF || captureBusy || motionBusy || !st.ready) return false
         if (!controller.startBurst(if (settings.saveLocation) location.currentOrNull() else null)) return false
         burstUris.clear()
         burstActive = true
@@ -1644,6 +1824,7 @@ class CameraActivity : AppCompatActivity() {
     // ---------------------------------------------------------------------
 
     private fun selectMode(mode: CaptureMode) {
+        if (motionBusy) return
         cancelCountdown()
         controller.setMode(mode)
         feedback.haptic(binding.modeTabs, settings.haptics)
@@ -1913,6 +2094,9 @@ class CameraActivity : AppCompatActivity() {
         private const val LIVE_LABEL_INTERVAL_MS = 300L
         private const val THUMB_PX = 192
         private const val BURST_SETTLE_MS = 1200L
+        private const val MOTION_CAPTURE_MS = 1500L
+        private const val MOTION_COVER_DELAY_MS = 120L
+        private const val MOTION_FINISH_TIMEOUT_MS = 5000L
         private const val AI_FRAME_PX = 768
         private const val REVIEW_MAX_PX = 2048
         private const val RESULT_THUMB_PX = 320

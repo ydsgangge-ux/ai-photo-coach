@@ -21,6 +21,11 @@ data class FrameStats(
     val blueFraction: Float = 0f,
     /** Spread of the brightness, 0..0.5. Near 0 = a blank wall. */
     val contrast: Float = 0.2f,
+    /** Average brightness of each half of the frame, 0..1; used for light direction. */
+    val leftLuma: Float = meanLuma,
+    val rightLuma: Float = meanLuma,
+    val topLuma: Float = meanLuma,
+    val bottomLuma: Float = meanLuma,
 ) {
     companion object {
         private const val GRID = 32
@@ -37,12 +42,18 @@ data class FrameStats(
             var warm = 0L
             var squares = 0L
             var blue = 0
+            var leftSum = 0L
+            var rightSum = 0L
+            var topSum = 0L
+            var bottomSum = 0L
             for (gy in 0 until GRID) {
                 val py = (gy * height + height / 2) / GRID
                 for (gx in 0 until GRID) {
                     val px = (gx * width + width / 2) / GRID
                     val l = y.at(px, py)
                     luma += l
+                    if (gx < GRID / 2) leftSum += l else rightSum += l
+                    if (gy < GRID / 2) topSum += l else bottomSum += l
                     if (l < DARK) dark++
                     if (l > BRIGHT) bright++
                     // V carries red-difference, U blue-difference.
@@ -68,6 +79,10 @@ data class FrameStats(
                 warmth = warm / n / 255f,
                 blueFraction = blue / n,
                 contrast = sqrt((squares / n - mean * mean).coerceAtLeast(0f)) / 255f,
+                leftLuma = leftSum / (n / 2f) / 255f,
+                rightLuma = rightSum / (n / 2f) / 255f,
+                topLuma = topSum / (n / 2f) / 255f,
+                bottomLuma = bottomSum / (n / 2f) / 255f,
             )
         }
 
@@ -82,6 +97,10 @@ data class FrameStats(
             var warm = 0L
             var squares = 0L
             var blue = 0
+            var leftSum = 0L
+            var rightSum = 0L
+            var topSum = 0L
+            var bottomSum = 0L
             val row = IntArray(GRID)
             for (gy in 0 until GRID) {
                 val py = (gy * h + h / 2) / GRID
@@ -93,6 +112,8 @@ data class FrameStats(
                     val b = p and 0xFF
                     val l = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
                     luma += l
+                    if (gx < GRID / 2) leftSum += l else rightSum += l
+                    if (gy < GRID / 2) topSum += l else bottomSum += l
                     if (l < DARK) dark++
                     if (l > BRIGHT) bright++
                     // Approximate the YUV chroma from RGB: Cr ~ (R-Y), Cb ~ (B-Y).
@@ -116,6 +137,10 @@ data class FrameStats(
                 warmth = warm / n / 255f,
                 blueFraction = blue / n,
                 contrast = sqrt((squares / n - mean * mean).coerceAtLeast(0f)) / 255f,
+                leftLuma = leftSum / (n / 2f) / 255f,
+                rightLuma = rightSum / (n / 2f) / 255f,
+                topLuma = topSum / (n / 2f) / 255f,
+                bottomLuma = bottomSum / (n / 2f) / 255f,
             )
         }
 

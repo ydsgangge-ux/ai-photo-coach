@@ -122,6 +122,12 @@
             android:theme="@style/Theme.CustomCamera.Viewfinder" />
 
         <activity
+            android:name=".gallery.StereoViewerActivity"
+            android:exported="false"
+            android:label="@string/stereo_title"
+            android:theme="@style/Theme.CustomCamera.Viewfinder" />
+
+        <activity
             android:name=".settings.SettingsActivity"
             android:exported="false"
             android:label="@string/settings_title" />

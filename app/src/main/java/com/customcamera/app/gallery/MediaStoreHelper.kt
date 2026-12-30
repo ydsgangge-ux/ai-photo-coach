@@ -10,7 +10,9 @@ import com.customcamera.app.core.MediaNaming
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
 
 /**
  * Builds MediaStore insert targets so captures land in the shared gallery under
@@ -48,6 +50,14 @@ object MediaStoreHelper {
      */
     fun editTarget(editTime: Date, originalDateTaken: Long): Target =
         target(MediaNaming.editedFileName(editTime), MediaNaming.Kind.PHOTO, originalDateTaken)
+
+    /** Insert target for a motion photo (JPEG cover with an appended MP4 clip). */
+    fun motionTarget(time: Date): Target =
+        target("MV_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(time) + ".jpg", MediaNaming.Kind.PHOTO, time.time)
+
+    /** Insert target for a generated side-by-side 3D image. */
+    fun stereoTarget(time: Date): Target =
+        target("SBS_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(time) + ".jpg", MediaNaming.Kind.PHOTO, time.time)
 
     private fun target(name: String, kind: MediaNaming.Kind, dateTaken: Long): Target {
         val values = ContentValues().apply {

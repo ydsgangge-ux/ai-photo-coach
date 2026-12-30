@@ -10,7 +10,7 @@ class CameraOptionsTest {
     @Test
     fun `extension modes are hidden when unsupported`() {
         val modes = CaptureMode.available(emptySet())
-        assertEquals(listOf(CaptureMode.PHOTO, CaptureMode.VIDEO, CaptureMode.PRO, CaptureMode.SCAN), modes)
+        assertEquals(listOf(CaptureMode.PHOTO, CaptureMode.MOTION, CaptureMode.VIDEO, CaptureMode.PRO, CaptureMode.SCAN), modes)
     }
 
     @Test
@@ -24,7 +24,7 @@ class CameraOptionsTest {
     fun `dual mode is listed only with a concurrent camera pair`() {
         assertFalse(CaptureMode.DUAL in CaptureMode.available(emptySet()))
         val modes = CaptureMode.available(emptySet(), dualSupported = true)
-        assertEquals(listOf(CaptureMode.PHOTO, CaptureMode.VIDEO, CaptureMode.DUAL, CaptureMode.PRO, CaptureMode.SCAN), modes)
+        assertEquals(listOf(CaptureMode.PHOTO, CaptureMode.MOTION, CaptureMode.VIDEO, CaptureMode.DUAL, CaptureMode.PRO, CaptureMode.SCAN), modes)
     }
 
     @Test
@@ -49,6 +49,9 @@ class CameraOptionsTest {
         assertTrue(CaptureMode.NIGHT.isPhotoLike)
         assertFalse(CaptureMode.VIDEO.isPhotoLike)
         assertFalse(CaptureMode.SCAN.isPhotoLike)
+        assertFalse(CaptureMode.MOTION.isPhotoLike)
+        assertTrue(CaptureMode.MOTION.isMotion)
+        assertFalse(CaptureMode.MOTION.isVideo)
     }
 
     @Test

@@ -51,7 +51,9 @@ import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.ExperimentalPersistentRecording
 import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.PendingRecording
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
 import androidx.camera.video.Recorder
@@ -429,7 +431,7 @@ class CameraController(
         coach.clearOutputs()
 
         val useCases = buildUseCases(mode, baseInfo, extensionMode, baseSelector, facingFront, safeMode, allowAnalysis)
-        val (shortSide, longSide) = if (mode == CaptureMode.VIDEO) 9 to 16 else st.aspect.width to st.aspect.height
+        val (shortSide, longSide) = if (mode == CaptureMode.VIDEO || mode == CaptureMode.MOTION) 9 to 16 else st.aspect.width to st.aspect.height
         val ratio = if (landscapeWindow) Rational(longSide, shortSide) else Rational(shortSide, longSide)
         val viewPort = ViewPort.Builder(ratio, previewView.display?.rotation ?: Surface.ROTATION_0)
             .setScaleType(ViewPort.FILL_CENTER)
@@ -480,7 +482,7 @@ class CameraController(
                 torchStrength = (settings.torchLevel ?: deviceTorch).coerceIn(0, torchMax),
                 peakingAvailable = boundPeaking,
                 coachAvailable = boundCoach,
-                snapshotAvailable = mode == CaptureMode.VIDEO && imageCapture != null,
+                snapshotAvailable = (mode == CaptureMode.VIDEO || mode == CaptureMode.MOTION) && imageCapture != null,
                 rawActive = imageCapture?.outputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG,
                 ultraHdrActive = imageCapture?.outputFormat == ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR,
             )
@@ -554,7 +556,7 @@ class CameraController(
     ): List<UseCase> {
         val st = _state.value
         val aspectStrategy = when {
-            mode == CaptureMode.VIDEO || st.aspect == AspectOption.RATIO_16_9 -> AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+            mode == CaptureMode.VIDEO || mode == CaptureMode.MOTION || st.aspect == AspectOption.RATIO_16_9 -> AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
             else -> AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
         }
 
@@ -571,8 +573,8 @@ class CameraController(
         boundPeaking = false
         boundCoach = false
         when (mode) {
-            CaptureMode.VIDEO -> {
-                useCases += obtainVideoCapture(info, front, safeMode, dual = false)
+            CaptureMode.VIDEO, CaptureMode.MOTION -> {
+                useCases += obtainVideoCapture(info, front, safeMode, dual = false, motion = mode == CaptureMode.MOTION)
                 // Still capture while recording is an extra stream (PRIV preview + PRIV record +
                 // JPEG is guaranteed from LIMITED up, but not next to 10-bit HDR everywhere), so
                 // it is dropped with the other optional streams on the bind fallback ladder.
@@ -599,7 +601,7 @@ class CameraController(
                 }
             }
         }
-        if (mode != CaptureMode.VIDEO && recording != null) {
+        if (mode != CaptureMode.VIDEO && mode != CaptureMode.MOTION && recording != null) {
             // Never drop an active persistent recording when switching mode.
             videoCapture?.let { useCases += it }
         }
@@ -662,12 +664,23 @@ class CameraController(
         .also { imageCapture = it }
 
     /** Reuses the existing VideoCapture when possible so persistent recordings survive rebinds. */
-    private fun obtainVideoCapture(info: CameraInfo, front: Boolean, safeMode: Boolean, dual: Boolean): VideoCapture<Recorder> {
+    private fun obtainVideoCapture(
+        info: CameraInfo,
+        front: Boolean,
+        safeMode: Boolean,
+        dual: Boolean,
+        motion: Boolean = false,
+    ): VideoCapture<Recorder> {
         val caps = Recorder.getVideoCapabilities(info)
         val config = VideoConfig(
             // Concurrent streams are limited to 720p/1440p by the platform; ask for at most FHD.
-            quality = if (dual && settings.videoQuality == VideoQualityOption.UHD) VideoQualityOption.FHD else settings.videoQuality,
-            hdr = !safeMode && settings.videoHdr && DynamicRange.HLG_10_BIT in caps.supportedDynamicRanges,
+            // Motion photos keep the clip small (720p) because it is embedded in the JPEG.
+            quality = when {
+                motion -> VideoQualityOption.HD
+                dual && settings.videoQuality == VideoQualityOption.UHD -> VideoQualityOption.FHD
+                else -> settings.videoQuality
+            },
+            hdr = !safeMode && !motion && settings.videoHdr && DynamicRange.HLG_10_BIT in caps.supportedDynamicRanges,
             stabilization = !safeMode && settings.videoStabilization && caps.isStabilizationSupported,
             mirror = settings.mirrorFront,
             dual = dual,
@@ -1239,10 +1252,26 @@ class CameraController(
             .setContentValues(target.values)
             .apply { location?.let { setLocation(it) } }
             .build()
-        var pending = vc.output.prepareRecording(context, options).asPersistentRecording()
+        val pending = vc.output.prepareRecording(context, options).asPersistentRecording()
+        startRecordingWith(pending, withAudio)
+    }
+
+    /** Records a clip into a private file (used by motion photos, never shown in the gallery). */
+    @SuppressLint("MissingPermission") // Checked explicitly below.
+    fun startRecordingToFile(file: File, withAudio: Boolean) {
+        val vc = videoCapture ?: return emit(CameraEvent.Error(context.getString(R.string.error_video_not_ready)))
+        if (recording != null) return
+        val options = FileOutputOptions.Builder(file).build()
+        val pending = vc.output.prepareRecording(context, options).asPersistentRecording()
+        startRecordingWith(pending, withAudio)
+    }
+
+    @SuppressLint("MissingPermission") // Checked explicitly below.
+    private fun startRecordingWith(pending: PendingRecording, withAudio: Boolean) {
+        var prepared = pending
         val audioGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (withAudio && audioGranted) pending = pending.withAudioEnabled()
-        recording = pending.start(mainExecutor) { event -> onRecordEvent(event) }
+        if (withAudio && audioGranted) prepared = prepared.withAudioEnabled()
+        recording = prepared.start(mainExecutor) { event -> onRecordEvent(event) }
     }
 
     private fun onRecordEvent(event: VideoRecordEvent) {

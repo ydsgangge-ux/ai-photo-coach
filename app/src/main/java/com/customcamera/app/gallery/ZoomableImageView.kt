@@ -24,6 +24,9 @@ class ZoomableImageView @JvmOverloads constructor(
     /** Single tap (used by the viewer to toggle its chrome). */
     var onSingleTap: (() -> Unit)? = null
 
+    /** Long press (used by the viewer to play a motion photo). */
+    var onLongPress: (() -> Unit)? = null
+
     private val baseMatrix = Matrix()
     private val userMatrix = Matrix()
     private val drawMatrix = Matrix()
@@ -55,6 +58,10 @@ class ZoomableImageView @JvmOverloads constructor(
         override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
             onSingleTap?.invoke()
             return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            onLongPress?.invoke()
         }
 
         override fun onDoubleTap(e: MotionEvent): Boolean {

@@ -13,6 +13,7 @@ import com.customcamera.app.core.PipCorner
 import com.customcamera.app.core.TimerOption
 import com.customcamera.app.core.VideoQualityOption
 import com.customcamera.app.core.VolumeKeyAction
+import com.customcamera.app.coach.portrait.PortraitShot
 
 /**
  * Typed access to the app's SharedPreferences.
@@ -68,6 +69,7 @@ class AppSettings(private val prefs: SharedPreferences) {
         const val PRO_EXPOSURE_NS = "state_pro_exposure_ns"
         const val PRO_AWB = "state_pro_awb"
         const val PRO_FOCUS = "state_pro_focus"
+        const val PORTRAIT_SHOT = "state_portrait_shot"
     }
 
     var grid: GridOption
@@ -117,6 +119,11 @@ class AppSettings(private val prefs: SharedPreferences) {
     var styleKey: String
         get() = prefs.getString(Keys.STYLE, "auto") ?: "auto"
         set(value) = prefs.edit { putString(Keys.STYLE, value) }
+
+    /** Portrait framing used by the lens/light advisor. */
+    var portraitShot: PortraitShot
+        get() = PortraitShot.fromKey(prefs.getString(Keys.PORTRAIT_SHOT, PortraitShot.HALF.key))
+        set(value) = prefs.edit { putString(Keys.PORTRAIT_SHOT, value.key) }
 
     /** Optional cloud AI; off by default. Nothing is uploaded unless the user taps AI ideas. */
     var cloudEnabled: Boolean
