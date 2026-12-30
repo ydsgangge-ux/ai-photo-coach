@@ -10,6 +10,7 @@ import android.widget.MediaController
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -350,7 +351,13 @@ class MediaViewerActivity : AppCompatActivity() {
                 b.image.isVisible = false
                 b.video.isVisible = true
                 b.video.setMediaController(null)
-                b.video.setVideoURI(android.net.Uri.fromFile(file))
+                // MediaPlayer cannot open app-private cache paths directly; serve via FileProvider.
+                val videoUri = FileProvider.getUriForFile(
+                    this@MediaViewerActivity,
+                    packageName + ".fileprovider",
+                    file,
+                )
+                b.video.setVideoURI(videoUri)
                 b.video.setOnCompletionListener { resetVideo(holder) }
                 b.video.setOnPreparedListener { it.start() }
             }

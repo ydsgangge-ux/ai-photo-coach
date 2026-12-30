@@ -16,6 +16,7 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES20
 import android.opengl.GLUtils
+import android.util.Log
 import androidx.annotation.WorkerThread
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
@@ -49,6 +50,7 @@ object StereoVideoProcessor {
     private const val MAX_FRAMES = 45
     private const val BIT_RATE = 3_500_000
     private const val MIME = "video/avc"
+    private const val TAG = "StereoVideoProcessor"
     private const val INNER_R2 = 0.45f * 0.45f
 
     private const val VERTEX_SHADER = """
@@ -109,8 +111,8 @@ object StereoVideoProcessor {
             if (first.width <= 0 || first.height <= 0) return false
 
             val scale = min(1f, MAX_DIM.toFloat() / max(first.width, first.height))
-            val viewW = even((first.width * scale).roundToInt().coerceAtLeast(16))
-            val viewH = even((first.height * scale).roundToInt().coerceAtLeast(16))
+            val viewW = align16((first.width * scale).roundToInt().coerceAtLeast(16))
+            val viewH = align16((first.height * scale).roundToInt().coerceAtLeast(16))
             val outW = viewW * 2
             val outH = viewH
             val frac = parallaxFraction.coerceIn(MIN_PARALLAX, MAX_PARALLAX)
@@ -129,22 +131,29 @@ object StereoVideoProcessor {
                 setInteger(MediaFormat.KEY_FRAME_RATE, OUTPUT_FPS)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
-            encoder = MediaCodec.createEncoderByType(MIME).apply {
-                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                start()
-            }
+            encoder = MediaCodec.createEncoderByType(MIME)
+            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            // Must be created after configure() and before start().
             val inputSurface = encoder.createInputSurface()
+            encoder.start()
             muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val state = MuxState()
             egl = EglEnv.create(inputSurface)
             val program = buildProgram()
             val textureId = createTexture()
-            val quad = FloatBuffer.allocate(16).apply {
-                // x, y, u, v — v=0 is the bitmap's top row, so the image is upright.
-                put(-1f); put(-1f); put(0f); put(1f)
-                put(1f); put(-1f); put(1f); put(1f)
-                put(-1f); put(1f); put(0f); put(0f)
-                put(1f); put(1f); put(1f); put(0f)
+            // Full-screen quad; v=0 is the bitmap's top row, so the image is upright.
+            val positions = FloatBuffer.allocate(8).apply {
+                put(-1f); put(-1f)
+                put(1f); put(-1f)
+                put(-1f); put(1f)
+                put(1f); put(1f)
+                position(0)
+            }
+            val uvs = FloatBuffer.allocate(8).apply {
+                put(0f); put(1f)
+                put(1f); put(1f)
+                put(0f); put(0f)
+                put(1f); put(0f)
                 position(0)
             }
             val aPos = GLES20.glGetAttribLocation(program, "aPos")
@@ -164,11 +173,9 @@ object StereoVideoProcessor {
             GLES20.glUniform1f(uCrop, frac + 0.002f)
             GLES20.glUniform2f(uCenter, cx, cy)
             GLES20.glUniform2f(uRadius, rx, ry)
-            quad.position(0)
-            GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 16, quad)
+            GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 8, positions)
             GLES20.glEnableVertexAttribArray(aPos)
-            quad.position(2)
-            GLES20.glVertexAttribPointer(aUv, 2, GLES20.GL_FLOAT, false, 16, quad)
+            GLES20.glVertexAttribPointer(aUv, 2, GLES20.GL_FLOAT, false, 8, uvs)
             GLES20.glEnableVertexAttribArray(aUv)
 
             for (i in 0 until frameCount) {
@@ -203,6 +210,7 @@ object StereoVideoProcessor {
             success = state.started && eos
             runCatching { if (state.started) muxer.stop() }
         } catch (e: Exception) {
+            Log.w(TAG, "SBS video generation failed", e)
             success = false
         } finally {
             runCatching { egl?.release() }
@@ -216,7 +224,8 @@ object StereoVideoProcessor {
         return success
     }
 
-    private fun even(value: Int): Int = if (value % 2 == 0) value else value + 1
+    /** Hardware encoders generally require 16-pixel alignment. */
+    private fun align16(value: Int): Int = (((value + 8) / 16) * 16).coerceAtLeast(16)
 
     private fun rotateIfNeeded(bitmap: Bitmap, rotation: Int): Bitmap {
         val normalized = ((rotation % 360) + 360) % 360
@@ -357,7 +366,6 @@ object StereoVideoProcessor {
                     EGL14.EGL_RED_SIZE, 8,
                     EGL14.EGL_GREEN_SIZE, 8,
                     EGL14.EGL_BLUE_SIZE, 8,
-                    EGL14.EGL_ALPHA_SIZE, 8,
                     EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
                     EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
                     EGL14.EGL_NONE,
