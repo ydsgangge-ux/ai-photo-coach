@@ -169,21 +169,27 @@ object StereoVideoProcessor {
             egl = stage("egl setup") { EglEnv.create(inputSurface) }
             val program = stage("shader build") { buildProgram() }
             val textureId = stage("texture create") { createTexture() }
+            // GLES requires direct, native-order buffers for vertex attributes.
+            fun directFloats(vararg values: Float): FloatBuffer {
+                val buffer = ByteBuffer.allocateDirect(values.size * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+                buffer.put(values).position(0)
+                return buffer
+            }
             // Full-screen quad; v=0 is the bitmap's top row, so the image is upright.
-            val positions = FloatBuffer.allocate(8).apply {
-                put(-1f); put(-1f)
-                put(1f); put(-1f)
-                put(-1f); put(1f)
-                put(1f); put(1f)
-                position(0)
-            }
-            val uvs = FloatBuffer.allocate(8).apply {
-                put(0f); put(1f)
-                put(1f); put(1f)
-                put(0f); put(0f)
-                put(1f); put(0f)
-                position(0)
-            }
+            val positions = directFloats(
+                -1f, -1f,
+                1f, -1f,
+                -1f, 1f,
+                1f, 1f,
+            )
+            val uvs = directFloats(
+                0f, 1f,
+                1f, 1f,
+                0f, 0f,
+                1f, 0f,
+            )
             val aPos = GLES20.glGetAttribLocation(program, "aPos")
             val aUv = GLES20.glGetAttribLocation(program, "aUv")
             val uTex = GLES20.glGetUniformLocation(program, "uTex")
