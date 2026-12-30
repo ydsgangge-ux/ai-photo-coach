@@ -82,6 +82,8 @@ object StereoVideoProcessor {
         }
     """
 
+    class StereoVideoException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
     private class MuxState {
         var trackIndex = -1
         var started = false
@@ -92,23 +94,44 @@ object StereoVideoProcessor {
      * at least one frame was encoded. Safe to call from a worker thread.
      */
     @WorkerThread
-    fun process(source: File, output: File, parallaxFraction: Float = DEFAULT_PARALLAX): Boolean {
-        if (!source.isFile || source.length() < 1024) return false
+    fun process(source: File, output: File, parallaxFraction: Float = DEFAULT_PARALLAX): Boolean = try {
+        processOrThrow(source, output, parallaxFraction)
+        true
+    } catch (e: Exception) {
+        Log.w(TAG, "SBS video generation failed", e)
+        runCatching { output.delete() }
+        false
+    }
+
+    /** Same as [process] but throws a [StereoVideoException] with the failing stage for diagnostics. */
+    @WorkerThread
+    fun processOrThrow(source: File, output: File, parallaxFraction: Float = DEFAULT_PARALLAX) {
+        if (!source.isFile || source.length() < 1024) throw StereoVideoException("clip missing or empty")
         val retriever = MediaMetadataRetriever()
         var encoder: MediaCodec? = null
         var muxer: MediaMuxer? = null
         var egl: EglEnv? = null
         var first: Bitmap? = null
-        var success = false
+        var completed = false
         try {
-            retriever.setDataSource(source.absolutePath)
-            val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-                ?.takeIf { it > 0 } ?: 1500L
-            val rawFirst = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.frameAtTime ?: return false
+            stage("read clip") {
+                retriever.setDataSource(source.absolutePath)
+            }
+            val rotation = runCatching {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            }.getOrDefault(0)
+            val durationMs = runCatching {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+            }.getOrNull()?.takeIf { it > 0 } ?: 1500L
+            val rawFirst = stage("first frame") {
+                retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST)
+                    ?: retriever.getFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.frameAtTime
+                    ?: throw IllegalStateException("decoder returned no frame")
+            }
             first = rotateIfNeeded(rawFirst, rotation)
-            if (first.width <= 0 || first.height <= 0) return false
+            if (first.width <= 0 || first.height <= 0) throw StereoVideoException("invalid frame size")
 
             val scale = min(1f, MAX_DIM.toFloat() / max(first.width, first.height))
             val viewW = align16((first.width * scale).roundToInt().coerceAtLeast(16))
@@ -131,16 +154,21 @@ object StereoVideoProcessor {
                 setInteger(MediaFormat.KEY_FRAME_RATE, OUTPUT_FPS)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
-            encoder = MediaCodec.createEncoderByType(MIME)
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            // Must be created after configure() and before start().
-            val inputSurface = encoder.createInputSurface()
-            encoder.start()
-            muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val enc = stage("encoder configure " + outW + "x" + outH) {
+                MediaCodec.createEncoderByType(MIME).also {
+                    encoder = it
+                    it.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
+            }
+            val inputSurface = stage("encoder input surface") { enc.createInputSurface() }
+            stage("encoder start") { enc.start() }
+            val mux = stage("muxer create") {
+                MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).also { muxer = it }
+            }
             val state = MuxState()
-            egl = EglEnv.create(inputSurface)
-            val program = buildProgram()
-            val textureId = createTexture()
+            egl = stage("egl setup") { EglEnv.create(inputSurface) }
+            val program = stage("shader build") { buildProgram() }
+            val textureId = stage("texture create") { createTexture() }
             // Full-screen quad; v=0 is the bitmap's top row, so the image is upright.
             val positions = FloatBuffer.allocate(8).apply {
                 put(-1f); put(-1f)
@@ -164,6 +192,7 @@ object StereoVideoProcessor {
             val uCrop = GLES20.glGetUniformLocation(program, "uCrop")
             val uCenter = GLES20.glGetUniformLocation(program, "uCenter")
             val uRadius = GLES20.glGetUniformLocation(program, "uRadius")
+            if (aPos < 0 || aUv < 0) throw StereoVideoException("shader attribute missing")
 
             GLES20.glDisable(GLES20.GL_DEPTH_TEST)
             GLES20.glDisable(GLES20.GL_BLEND)
@@ -173,45 +202,55 @@ object StereoVideoProcessor {
             GLES20.glUniform1f(uCrop, frac + 0.002f)
             GLES20.glUniform2f(uCenter, cx, cy)
             GLES20.glUniform2f(uRadius, rx, ry)
-            GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 8, positions)
-            GLES20.glEnableVertexAttribArray(aPos)
-            GLES20.glVertexAttribPointer(aUv, 2, GLES20.GL_FLOAT, false, 8, uvs)
-            GLES20.glEnableVertexAttribArray(aUv)
 
             for (i in 0 until frameCount) {
                 val timeUs = i * 1_000_000L / OUTPUT_FPS
                 val frame = if (i == 0) {
                     first
                 } else {
-                    val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: break
+                    val raw = stage("frame " + i) {
+                        retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                            ?: throw IllegalStateException("decoder returned null")
+                    }
                     rotateIfNeeded(raw, rotation)
                 }
-                GLES20.glClearColor(0f, 0f, 0f, 1f)
-                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
-                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, frame, 0)
+                stage("render frame " + i) {
+                    GLES20.glClearColor(0f, 0f, 0f, 1f)
+                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, frame, 0)
+                    GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 8, positions)
+                    GLES20.glEnableVertexAttribArray(aPos)
+                    GLES20.glVertexAttribPointer(aUv, 2, GLES20.GL_FLOAT, false, 8, uvs)
+                    GLES20.glEnableVertexAttribArray(aUv)
 
-                GLES20.glViewport(0, 0, viewW, viewH)
-                GLES20.glUniform1f(uDir, -1f)
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                    GLES20.glViewport(0, 0, viewW, viewH)
+                    GLES20.glUniform1f(uDir, -1f)
+                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
-                GLES20.glViewport(viewW, 0, viewW, viewH)
-                GLES20.glUniform1f(uDir, 1f)
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-                egl.setPresentationTime(timeUs * 1000L)
-                egl.swapBuffers()
-                drainEncoder(encoder, muxer, state, endOfStream = false)
+                    GLES20.glViewport(viewW, 0, viewW, viewH)
+                    GLES20.glUniform1f(uDir, 1f)
+                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                    if (i == 0) {
+                        val glError = GLES20.glGetError()
+                        if (glError != GLES20.GL_NO_ERROR) {
+                            throw IllegalStateException("GL error 0x" + Integer.toHexString(glError))
+                        }
+                    }
+                    egl.setPresentationTime(timeUs * 1000L)
+                    if (!egl.swapBuffers()) throw IllegalStateException("eglSwapBuffers failed")
+                }
+                stage("drain frame " + i) { drainEncoder(enc, mux, state, endOfStream = false) }
                 if (i > 0 && frame !== first) frame.recycle()
             }
-            encoder.signalEndOfInputStream()
-            val eos = drainEncoder(encoder, muxer, state, endOfStream = true)
-            success = state.started && eos
-            runCatching { if (state.started) muxer.stop() }
-        } catch (e: Exception) {
-            Log.w(TAG, "SBS video generation failed", e)
-            success = false
+            stage("encoder finish") {
+                enc.signalEndOfInputStream()
+                val eos = drainEncoder(enc, mux, state, endOfStream = true)
+                if (!state.started || !eos) throw IllegalStateException("encoder did not finish (started=" + state.started + ", eos=" + eos + ")")
+                mux.stop()
+            }
+            completed = true
         } finally {
             runCatching { egl?.release() }
             runCatching { encoder?.stop() }
@@ -219,9 +258,16 @@ object StereoVideoProcessor {
             runCatching { muxer?.release() }
             runCatching { retriever.release() }
             runCatching { first?.recycle() }
-            if (!success) runCatching { output.delete() }
+            if (!completed) runCatching { output.delete() }
         }
-        return success
+    }
+
+    private inline fun <T> stage(name: String, block: () -> T): T = try {
+        block()
+    } catch (e: StereoVideoException) {
+        throw e
+    } catch (e: Exception) {
+        throw StereoVideoException(name + ": " + (e.message ?: e.javaClass.simpleName), e)
     }
 
     /** Hardware encoders generally require 16-pixel alignment. */
@@ -344,9 +390,7 @@ object StereoVideoProcessor {
             EGLExt.eglPresentationTimeANDROID(display, surface, nanos)
         }
 
-        fun swapBuffers() {
-            EGL14.eglSwapBuffers(display, surface)
-        }
+        fun swapBuffers(): Boolean = EGL14.eglSwapBuffers(display, surface)
 
         fun release() {
             EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
@@ -362,19 +406,23 @@ object StereoVideoProcessor {
                 if (display == EGL14.EGL_NO_DISPLAY) throw IllegalStateException("no EGL display")
                 val version = IntArray(2)
                 if (!EGL14.eglInitialize(display, version, 0, version, 1)) throw IllegalStateException("eglInitialize failed")
-                val configAttribs = intArrayOf(
-                    EGL14.EGL_RED_SIZE, 8,
-                    EGL14.EGL_GREEN_SIZE, 8,
-                    EGL14.EGL_BLUE_SIZE, 8,
-                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                    EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
-                    EGL14.EGL_NONE,
-                )
+                // Prefer a recordable config (required by some GPU/encoder pairs), fall back without it.
+                val recordable = 0x3142 // EGL_RECORDABLE_ANDROID
                 val configs = arrayOfNulls<EGLConfig>(1)
                 val count = IntArray(1)
-                if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, count, 0) || count[0] <= 0) {
-                    throw IllegalStateException("no EGL config")
+                fun choose(withRecordable: Boolean): Boolean {
+                    val attribs = intArrayOf(
+                        EGL14.EGL_RED_SIZE, 8,
+                        EGL14.EGL_GREEN_SIZE, 8,
+                        EGL14.EGL_BLUE_SIZE, 8,
+                        EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                        EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                        *if (withRecordable) intArrayOf(recordable, 1) else intArrayOf(),
+                        EGL14.EGL_NONE,
+                    )
+                    return EGL14.eglChooseConfig(display, attribs, 0, configs, 0, 1, count, 0) && count[0] > 0
                 }
+                if (!choose(true) && !choose(false)) throw IllegalStateException("no EGL config")
                 val contextAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
                 val context = EGL14.eglCreateContext(display, configs[0], EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
                 if (context == EGL14.EGL_NO_CONTEXT) throw IllegalStateException("eglCreateContext failed")

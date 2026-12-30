@@ -124,13 +124,19 @@ class MediaViewerActivity : AppCompatActivity() {
             }
             stereoMotionBusy = true
             Toast.makeText(this@MediaViewerActivity, R.string.stereo_motion_working, Toast.LENGTH_SHORT).show()
+            var failure: String? = null
             val saved = withContext(Dispatchers.IO) {
-                val source = MotionPhoto.extractVideo(contentResolver, item.uri, cacheDir) ?: return@withContext null
+                val source = MotionPhoto.extractVideo(contentResolver, item.uri, cacheDir)
+                if (source == null) {
+                    failure = "clip extraction failed"
+                    return@withContext null
+                }
                 val out = File(cacheDir, "sbs_motion_" + System.currentTimeMillis() + ".mp4")
                 try {
-                    if (!StereoVideoProcessor.process(source, out)) return@withContext null
+                    StereoVideoProcessor.processOrThrow(source, out)
                     MotionPhoto.combine(contentResolver, null, out, stereo = true)
                 } catch (e: Exception) {
+                    failure = e.message ?: e.javaClass.simpleName
                     null
                 } finally {
                     source.delete()
@@ -142,7 +148,12 @@ class MediaViewerActivity : AppCompatActivity() {
                 Toast.makeText(this@MediaViewerActivity, R.string.stereo_motion_saved, Toast.LENGTH_SHORT).show()
                 load(saved)
             } else {
-                Toast.makeText(this@MediaViewerActivity, R.string.stereo_motion_failed, Toast.LENGTH_SHORT).show()
+                val detail = failure ?: ""
+                Toast.makeText(
+                    this@MediaViewerActivity,
+                    getString(R.string.stereo_motion_failed_detail, detail),
+                    Toast.LENGTH_LONG,
+                ).show()
             }
         }
     }

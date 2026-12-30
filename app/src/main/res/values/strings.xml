@@ -14,6 +14,7 @@
     <string name="stereo_motion_working">Generating 3D motion photo on GPU…</string>
     <string name="stereo_motion_saved">3D motion photo saved. Long-press to play.</string>
     <string name="stereo_motion_failed">Could not generate 3D motion photo.</string>
+    <string name="stereo_motion_failed_detail">Could not generate 3D motion photo: %1$s</string>
     <string name="mode_dual">Dual</string>
     <string name="mode_pro">Pro</string>
     <string name="mode_scan">Scan</string>

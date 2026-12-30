@@ -34,45 +34,25 @@ object MotionPhoto {
         return MediaStoreHelper.publish(resolver, target) { it.write(combined) }
     }
 
-    /** True when the JPEG at [uri] carries a readable appended MP4 clip. */
-    fun isMotionPhoto(resolver: ContentResolver, uri: Uri): Boolean = videoOffset(resolver, uri) != null
+    /** True when the JPEG at [uri] carries XMP motion metadata. */
+    fun isMotionPhoto(resolver: ContentResolver, uri: Uri): Boolean = motionTailSize(resolver, uri) != null
 
     /**
      * Copies the appended MP4 of the motion photo at [uri] into a cache file so a
-     * VideoView can play it. Returns null when the image is not a motion photo.
+     * VideoView or decoder can read it. Returns null when no usable clip exists.
      */
     fun extractVideo(resolver: ContentResolver, uri: Uri, cacheDir: File): File? {
-        val offset = videoOffset(resolver, uri) ?: return null
+        val tail = motionTailSize(resolver, uri) ?: return null
         val out = File(cacheDir, "motion_play_" + System.currentTimeMillis() + ".mp4")
         return try {
-            val input = resolver.openInputStream(uri) ?: return null
-            input.use { stream ->
-                var skipped = 0L
-                while (skipped < offset) {
-                    val n = stream.skip(offset - skipped)
-                    if (n > 0) {
-                        skipped += n
-                    } else if (stream.read() >= 0) {
-                        skipped++
-                    } else {
-                        return null
-                    }
-                }
-                FileOutputStream(out).use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val n = stream.read(buffer)
-                        if (n <= 0) break
-                        output.write(buffer, 0, n)
-                        total += n
-                    }
-                    if (total < 1024) {
-                        out.delete()
-                        return null
-                    }
-                }
+            val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+            var start = bytes.size - tail.toInt()
+            if (!hasFtyp(bytes, start)) {
+                // Fallback: locate the first ISO-BMFF "ftyp" box (covers offset/size quirks).
+                start = findMp4Start(bytes)
             }
+            if (start < 0 || bytes.size - start < 1024) return null
+            FileOutputStream(out).use { it.write(bytes, start, bytes.size - start) }
             out
         } catch (e: Exception) {
             out.delete()
@@ -80,15 +60,28 @@ object MotionPhoto {
         }
     }
 
-    /** Start offset of the appended MP4, derived from the XMP offset counted from EOF. */
-    private fun videoOffset(resolver: ContentResolver, uri: Uri): Long? {
-        val size = runCatching { resolver.openFileDescriptor(uri, "r")?.use { it.statSize } }.getOrNull() ?: return null
-        if (size <= 0) return null
+    /** Tail size recorded in XMP (bytes from EOF to the appended video). */
+    private fun motionTailSize(resolver: ContentResolver, uri: Uri): Long? {
         val head = runCatching { resolver.openInputStream(uri)?.use { readUpTo(it, SCAN_BYTES) } }.getOrNull() ?: return null
         val match = OFFSET_RE.find(String(head, Charsets.ISO_8859_1)) ?: return null
         val tail = match.groupValues[1].toLongOrNull() ?: return null
-        if (tail <= 0 || tail >= size) return null
-        return size - tail
+        return tail.takeIf { it > 0 }
+    }
+
+    private fun hasFtyp(bytes: ByteArray, start: Int): Boolean =
+        start >= 0 && start + 8 <= bytes.size &&
+            bytes[start + 4] == 'f'.code.toByte() &&
+            bytes[start + 5] == 't'.code.toByte() &&
+            bytes[start + 6] == 'y'.code.toByte() &&
+            bytes[start + 7] == 'p'.code.toByte()
+
+    private fun findMp4Start(bytes: ByteArray): Int {
+        var i = 4
+        while (i + 8 <= bytes.size) {
+            if (hasFtyp(bytes, i - 4)) return i - 4
+            i++
+        }
+        return -1
     }
 
     private fun readUpTo(input: InputStream, limit: Int): ByteArray {
