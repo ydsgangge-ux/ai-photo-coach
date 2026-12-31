@@ -815,8 +815,9 @@ class CameraActivity : AppCompatActivity() {
         )
         binding.coachButton.alpha = if (settings.coachEnabled) 1f else 0.65f
 
-        val extraLenses = state.lenses.size > 2
-        binding.lensButton.isVisible = extraLenses && !recording && mode != CaptureMode.DUAL
+        val hasLensChoices = state.lenses.size > 1
+        binding.lensButton.isVisible = hasLensChoices && mode != CaptureMode.DUAL &&
+            !(recording && mode == CaptureMode.MOTION)
         binding.settingsButton.isVisible = !recording && !secureLaunch
         binding.flipButton.isVisible = state.lenses.any { it.isFront } && state.lenses.any { !it.isFront } &&
             !(mode == CaptureMode.DUAL && recording)
@@ -1856,11 +1857,11 @@ class CameraActivity : AppCompatActivity() {
 
     private fun showLensPicker() {
         val st = controller.state.value
-        if (st.lenses.isEmpty() || st.recording != RecordingStatus.IDLE) return
-        val entries = mutableListOf<Pair<String?, String>>()
-        entries += null to getString(R.string.lens_default_back)
-        entries += FRONT_DEFAULT to getString(R.string.lens_default_front)
-        st.lenses.forEach { lens ->
+        if (st.lenses.isEmpty()) return
+        val recording = st.recording != RecordingStatus.IDLE
+        // Video keeps a persistent recording across camera switches; other modes do not.
+        if (recording && st.mode != CaptureMode.VIDEO) return
+        fun label(lens: com.customcamera.app.camera.LensDescriptor): String {
             val facing = getString(if (lens.isFront) R.string.lens_front else R.string.lens_back)
             val category = getString(
                 when (lens.category) {
@@ -1870,11 +1871,23 @@ class CameraActivity : AppCompatActivity() {
                     com.customcamera.app.core.LensMath.LensCategory.TELEPHOTO -> R.string.lens_tele
                 },
             )
-            var label = lens.equivalentFocalMm?.let { getString(R.string.lens_item_focal, facing, category, it, lens.cameraId) }
+            var text = lens.equivalentFocalMm?.let { getString(R.string.lens_item_focal, facing, category, it, lens.cameraId) }
                 ?: getString(R.string.lens_item, facing, category, lens.cameraId)
-            if (lens.isLogicalMultiCamera) label += " (${getString(R.string.lens_multi)})"
-            entries += lens.cameraId to label
+            if (lens.isLogicalMultiCamera) text += " (${getString(R.string.lens_multi)})"
+            return text
         }
+        val entries = mutableListOf<Pair<String?, String>>()
+        val backLenses = st.lenses.filter { !it.isFront }
+        val frontLenses = st.lenses.filter { it.isFront }
+        if (backLenses.isNotEmpty()) {
+            entries += null to getString(R.string.lens_default_back)
+            if (backLenses.size > 1) backLenses.forEach { entries += it.cameraId to label(it) }
+        }
+        if (frontLenses.isNotEmpty()) {
+            entries += FRONT_DEFAULT to getString(R.string.lens_default_front)
+            if (frontLenses.size > 1) frontLenses.forEach { entries += it.cameraId to label(it) }
+        }
+        if (entries.isEmpty()) return
         val selectedId = controller.selectedCameraId
         val checked = entries.indexOfFirst { (id, _) ->
             when {
@@ -1884,7 +1897,7 @@ class CameraActivity : AppCompatActivity() {
             }
         }
         MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.lens_picker_title)
+            .setTitle(if (recording) R.string.lens_picker_title_recording else R.string.lens_picker_title)
             .setSingleChoiceItems(entries.map { it.second }.toTypedArray(), checked) { dialog, which ->
                 when (val id = entries[which].first) {
                     null -> controller.selectCameraDefault(front = false)

@@ -96,6 +96,7 @@
 
     <!-- Lens picker -->
     <string name="lens_picker_title">本机摄像头</string>
+    <string name="lens_picker_title_recording">本机摄像头（录像中可切换）</string>
     <string name="lens_default_back">后置（自动切换镜头）</string>
     <string name="lens_default_front">前置（默认）</string>
     <string name="lens_front">前置</string>
@@ -107,6 +108,7 @@
     <string name="lens_item">%1$s · %2$s · 摄像头 %3$s</string>
     <string name="lens_item_focal">%1$s · %2$s %3$dmm · 摄像头 %4$s</string>
     <string name="lens_multi">多镜头</string>
+    <string name="error_recording_lens_unsupported">当前录像画质下该镜头不支持，请先停止录像或降低画质</string>
 
     <!-- Permissions -->
     <string name="permission_title">需要相机权限</string>

@@ -327,9 +327,7 @@ class CameraController(
     // Binding
     // ---------------------------------------------------------------------
 
-    private fun rebind() {
-        if (provider != null) bind()
-    }
+    private fun rebind(): Boolean = provider?.let { bind() } ?: false
 
     /**
      * Binds the requested camera, falling back to a reduced configuration and
@@ -367,7 +365,8 @@ class CameraController(
         val candidates: List<String?> = buildList {
             if (requestedCameraId != null) add(requestedCameraId) else add(null)
             addAll(sameFacing)
-            addAll(otherFacing)
+            // Do not silently switch to the other facing while a recording is running.
+            if (recording == null) addAll(otherFacing)
         }.distinct()
 
         var lastError: Throwable? = null
@@ -691,12 +690,7 @@ class CameraController(
         // in-progress recording"), giving ERROR_NO_VALID_DATA after quick corner/swap rebinds.
         videoCapture?.let { existing -> if (recording != null || (config == videoConfig && !dual)) return existing }
 
-        val preferred = when (config.quality) {
-            VideoQualityOption.UHD -> Quality.UHD
-            VideoQualityOption.FHD -> Quality.FHD
-            VideoQualityOption.HD -> Quality.HD
-            VideoQualityOption.SD -> Quality.SD
-        }
+        val preferred = qualityOf(config.quality)
         val recorder = Recorder.Builder()
             .setQualitySelector(QualitySelector.from(preferred, FallbackStrategy.lowerQualityOrHigherThan(preferred)))
             .build()
@@ -925,24 +919,88 @@ class CameraController(
 
     /** Toggles front/back, returning to the platform default camera for that facing. */
     fun switchFacing() {
+        val st = _state.value
+        val targetFront = !st.isFront
+        if (st.recording != RecordingStatus.IDLE && !canRecordWithFacing(targetFront, st.mode)) {
+            emit(CameraEvent.Error(context.getString(R.string.error_recording_lens_unsupported)))
+            return
+        }
+        val previousId = requestedCameraId
+        val previousFront = st.isFront
         requestedCameraId = null
-        _state.update { it.copy(isFront = !it.isFront, flash = if (it.flash == FlashOption.TORCH) FlashOption.OFF else it.flash) }
-        rebind()
+        _state.update { it.copy(isFront = targetFront, flash = if (it.flash == FlashOption.TORCH) FlashOption.OFF else it.flash) }
+        if (!rebind()) {
+            requestedCameraId = previousId
+            _state.update { it.copy(isFront = previousFront) }
+            rebind()
+        }
     }
 
     /** Binds a specific Camera2 id chosen in the lens picker. */
     fun selectCamera(cameraId: String) {
-        val lens = _state.value.lenses.firstOrNull { it.cameraId == cameraId } ?: return
+        val st = _state.value
+        val lens = st.lenses.firstOrNull { it.cameraId == cameraId } ?: return
+        if (requestedCameraId == cameraId) return
+        val info = provider?.availableCameraInfos?.firstOrNull { idOf(it) == cameraId }
+        if (st.recording != RecordingStatus.IDLE &&
+            (st.mode != CaptureMode.VIDEO || info == null || !canRecordWith(info))
+        ) {
+            emit(CameraEvent.Error(context.getString(R.string.error_recording_lens_unsupported)))
+            return
+        }
+        val previousId = requestedCameraId
+        val previousFront = st.isFront
         requestedCameraId = cameraId
         _state.update { it.copy(isFront = lens.isFront) }
-        rebind()
+        if (!rebind()) {
+            requestedCameraId = previousId
+            _state.update { it.copy(isFront = previousFront) }
+            rebind()
+        }
     }
 
     /** Returns to the platform default camera for the given facing. */
     fun selectCameraDefault(front: Boolean) {
+        val st = _state.value
+        if (requestedCameraId == null && st.isFront == front) return
+        if (st.recording != RecordingStatus.IDLE && !canRecordWithFacing(front, st.mode)) {
+            emit(CameraEvent.Error(context.getString(R.string.error_recording_lens_unsupported)))
+            return
+        }
+        val previousId = requestedCameraId
+        val previousFront = st.isFront
         requestedCameraId = null
         _state.update { it.copy(isFront = front) }
-        rebind()
+        if (!rebind()) {
+            requestedCameraId = previousId
+            _state.update { it.copy(isFront = previousFront) }
+            rebind()
+        }
+    }
+
+    private fun canRecordWithFacing(front: Boolean, mode: CaptureMode): Boolean {
+        if (mode != CaptureMode.VIDEO) return false
+        val info = provider?.availableCameraInfos?.firstOrNull { isFront(it) == front } ?: return false
+        return canRecordWith(info)
+    }
+
+    /** While recording, a lens switch must support the active persistent recording quality. */
+    private fun canRecordWith(info: CameraInfo): Boolean {
+        val config = videoConfig ?: return true
+        val caps = runCatching { Recorder.getVideoCapabilities(info) }.getOrNull() ?: return false
+        val dr = if (config.hdr && DynamicRange.HLG_10_BIT in caps.supportedDynamicRanges) {
+            DynamicRange.HLG_10_BIT
+        } else {
+            DynamicRange.SDR
+        }
+        return runCatching { caps.isQualitySupported(qualityOf(config.quality), dr) }.getOrDefault(false)
+    }
+
+    private fun qualityOf(option: VideoQualityOption): Quality = when (option) {
+        VideoQualityOption.UHD -> Quality.UHD
+        VideoQualityOption.FHD -> Quality.FHD
+        VideoQualityOption.HD -> Quality.HD
+        VideoQualityOption.SD -> Quality.SD
     }
 
     /** Explicitly selected camera id, or null when using the default for the current facing. */
