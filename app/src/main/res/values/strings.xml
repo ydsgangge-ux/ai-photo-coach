@@ -259,7 +259,7 @@
     <string name="pref_reset">Reset settings</string>
     <string name="pref_reset_done">Settings reset to defaults</string>
     <string name="licenses_body">CustomCamera is released under the MIT License.\n\nOpen-source libraries:\n• AndroidX (CameraX, AppCompat, Core, Lifecycle, Preference, RecyclerView, ViewPager2, ExifInterface, SplashScreen) — Apache License 2.0\n• Material Components for Android — Apache License 2.0\n• Kotlin and kotlinx.coroutines — Apache License 2.0\n• ZXing (barcode and QR decoding) — Apache License 2.0\n• PhotoCoach-Android (live coaching analysis core) — MIT License\n\nOn-device machine learning: Google ML Kit (face, object and pose detection), used under the Google APIs Terms of Service. All analysis runs on the device.</string>
-    <string name="privacy_url" translatable="false">https://github.com/tribixbite/CustomCamera/blob/main/PRIVACY.md</string>
+    <string name="privacy_url" translatable="false">https://github.com/ydsgangge-ux/ai-photo-coach/blob/main/PRIVACY.md</string>
 
     <!-- Live photography coach -->
     <string name="coach_short">AI</string>
