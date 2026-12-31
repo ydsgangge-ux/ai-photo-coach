@@ -108,6 +108,7 @@
     <string name="lens_item">%1$s · %2$s · camera %3$s</string>
     <string name="lens_item_focal">%1$s · %2$s %3$dmm · camera %4$s</string>
     <string name="lens_multi">multi-lens</string>
+    <string name="lens_physical">physical lens</string>
     <string name="error_recording_lens_unsupported">This camera does not support the current recording quality; stop recording or lower the quality first</string>
 
     <!-- Permissions -->

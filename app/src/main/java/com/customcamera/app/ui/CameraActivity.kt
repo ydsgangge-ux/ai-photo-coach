@@ -1871,21 +1871,27 @@ class CameraActivity : AppCompatActivity() {
                     com.customcamera.app.core.LensMath.LensCategory.TELEPHOTO -> R.string.lens_tele
                 },
             )
-            var text = lens.equivalentFocalMm?.let { getString(R.string.lens_item_focal, facing, category, it, lens.cameraId) }
-                ?: getString(R.string.lens_item, facing, category, lens.cameraId)
-            if (lens.isLogicalMultiCamera) text += " (${getString(R.string.lens_multi)})"
+            val displayId = lens.physicalCameraId ?: lens.cameraId
+            var text = lens.equivalentFocalMm?.let { getString(R.string.lens_item_focal, facing, category, it, displayId) }
+                ?: getString(R.string.lens_item, facing, category, displayId)
+            if (lens.physicalCameraId != null) text += " (${getString(R.string.lens_physical)})"
+            else if (lens.isLogicalMultiCamera) text += " (${getString(R.string.lens_multi)})"
             return text
         }
         val entries = mutableListOf<Pair<String?, String>>()
-        val backLenses = st.lenses.filter { !it.isFront }
-        val frontLenses = st.lenses.filter { it.isFront }
-        if (backLenses.isNotEmpty()) {
+        val backPrimary = st.lenses.filter { !it.isFront && it.physicalCameraId == null }
+        val backPhysical = st.lenses.filter { !it.isFront && it.physicalCameraId != null }
+        val frontPrimary = st.lenses.filter { it.isFront && it.physicalCameraId == null }
+        val frontPhysical = st.lenses.filter { it.isFront && it.physicalCameraId != null }
+        if (backPrimary.isNotEmpty() || backPhysical.isNotEmpty()) {
             entries += null to getString(R.string.lens_default_back)
-            if (backLenses.size > 1) backLenses.forEach { entries += it.cameraId to label(it) }
+            if (backPrimary.size > 1) backPrimary.forEach { entries += it.selectionId to label(it) }
+            backPhysical.forEach { entries += it.selectionId to label(it) }
         }
-        if (frontLenses.isNotEmpty()) {
+        if (frontPrimary.isNotEmpty() || frontPhysical.isNotEmpty()) {
             entries += FRONT_DEFAULT to getString(R.string.lens_default_front)
-            if (frontLenses.size > 1) frontLenses.forEach { entries += it.cameraId to label(it) }
+            if (frontPrimary.size > 1) frontPrimary.forEach { entries += it.selectionId to label(it) }
+            frontPhysical.forEach { entries += it.selectionId to label(it) }
         }
         if (entries.isEmpty()) return
         val selectedId = controller.selectedCameraId

@@ -108,6 +108,7 @@
     <string name="lens_item">%1$s · %2$s · 摄像头 %3$s</string>
     <string name="lens_item_focal">%1$s · %2$s %3$dmm · 摄像头 %4$s</string>
     <string name="lens_multi">多镜头</string>
+    <string name="lens_physical">物理镜头</string>
     <string name="error_recording_lens_unsupported">当前录像画质下该镜头不支持，请先停止录像或降低画质</string>
 
     <!-- Permissions -->

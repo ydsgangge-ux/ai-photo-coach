@@ -13,13 +13,19 @@ import com.customcamera.app.core.ScanContent
 
 /** A camera exposed by CameraX, described for the lens picker. */
 data class LensDescriptor(
+    /** Logical camera id (also the parent logical camera for a physical lens). */
     val cameraId: String,
     val isFront: Boolean,
     val equivalentFocalMm: Int?,
     val category: LensMath.LensCategory,
     val isLogicalMultiCamera: Boolean,
     val hasFlash: Boolean,
-)
+    /** Non-null when this entry selects a physical camera behind a logical multi-camera. */
+    val physicalCameraId: String? = null,
+) {
+    /** Stable key persisted by the lens picker; physical lenses use "logical#physical". */
+    val selectionId: String get() = if (physicalCameraId != null) "$cameraId#$physicalCameraId" else cameraId
+}
 
 /** Hardware limits for Pro mode, read from Camera2 characteristics. */
 data class ManualCapabilities(
