@@ -8,11 +8,13 @@ import android.graphics.Matrix
 import android.graphics.RectF
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.location.Location
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import android.util.Rational
@@ -1476,30 +1478,60 @@ class CameraController(
     private fun describeLenses(infos: List<CameraInfo>): List<LensDescriptor> {
         val result = mutableListOf<LensDescriptor>()
         val seen = mutableSetOf<String>()
+        val manager = runCatching { context.getSystemService(CameraManager::class.java) }.getOrNull()
         infos.forEach { info ->
             val parentId = runCatching { Camera2CameraInfo.from(info).cameraId }.getOrNull() ?: return@forEach
-            describeLens(info, parentId, null, isFront(info), info.isLogicalMultiCameraSupported, info.hasFlashUnit(), requireFocal = false)
+            val front = isFront(info)
+            val hasFlash = info.hasFlashUnit()
+            describeLens(info, parentId, null, front, info.isLogicalMultiCameraSupported, hasFlash, requireFocal = false)
                 ?.let { lens ->
                     if (seen.add(lens.selectionId)) result += lens
                 }
-            val physicals = runCatching { info.physicalCameraInfos }.getOrDefault(emptySet())
-            physicals.forEach { physical ->
-                val physicalId = runCatching { Camera2CameraInfo.from(physical).cameraId }.getOrNull() ?: return@forEach
+            val physicalInfos = runCatching { info.physicalCameraInfos }.getOrDefault(emptySet())
+                .mapNotNull { physical ->
+                    runCatching { Camera2CameraInfo.from(physical).cameraId to physical }.getOrNull()
+                }
+                .toMap()
+            // CameraX may report an empty physicalCameraInfos on some OEMs; query Camera2 directly.
+            val managerPhysicalIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && manager != null) {
+                runCatching { manager.getCameraCharacteristics(parentId).physicalCameraIds }.getOrDefault(emptySet())
+            } else emptySet()
+            val physicalIds = linkedSetOf<String>().apply {
+                addAll(physicalInfos.keys)
+                addAll(managerPhysicalIds)
+            }
+            physicalIds.forEach { physicalId ->
                 if (physicalId == parentId) return@forEach
                 val key = "$parentId#$physicalId"
                 if (key in seen) return@forEach
-                describeLens(
-                    info = physical,
-                    parentId = parentId,
-                    physicalId = physicalId,
-                    front = isFront(info),
-                    logical = false,
-                    hasFlash = info.hasFlashUnit(),
-                    requireFocal = true,
-                )?.let { lens ->
-                    if (seen.add(lens.selectionId)) result += lens
-                }
+                val lens = physicalInfos[physicalId]?.let { physicalInfo ->
+                    describeLens(
+                        info = physicalInfo,
+                        parentId = parentId,
+                        physicalId = physicalId,
+                        front = front,
+                        logical = false,
+                        hasFlash = hasFlash,
+                        requireFocal = false,
+                    )
+                } ?: runCatching { manager?.getCameraCharacteristics(physicalId) }.getOrNull()?.let { chars ->
+                    describeLensFromCharacteristics(chars, parentId, physicalId, front, hasFlash)
+                } ?: LensDescriptor(
+                    // Physical id is reported by Camera2 even if its characteristics are not
+                    // queryable separately; keep it selectable with a neutral label.
+                    cameraId = parentId,
+                    isFront = front,
+                    equivalentFocalMm = null,
+                    category = LensMath.category(null),
+                    isLogicalMultiCamera = false,
+                    hasFlash = hasFlash,
+                    physicalCameraId = physicalId,
+                )
+                if (seen.add(lens.selectionId)) result += lens
             }
+        }
+        if (BuildConfig.DEBUG) {
+            Log.d(TAG, "Lenses: " + result.joinToString { "${it.selectionId}:${it.equivalentFocalMm}mm" })
         }
         return result.sortedWith(
             compareBy(
@@ -1510,6 +1542,27 @@ class CameraController(
             ),
         )
     }
+
+    private fun describeLensFromCharacteristics(
+        chars: CameraCharacteristics,
+        parentId: String,
+        physicalId: String,
+        front: Boolean,
+        hasFlash: Boolean,
+    ): LensDescriptor? = runCatching {
+        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val eq = if (focal != null && sensor != null) LensMath.equivalentFocalLength(focal, sensor.width, sensor.height) else null
+        LensDescriptor(
+            cameraId = parentId,
+            isFront = front,
+            equivalentFocalMm = eq,
+            category = LensMath.category(eq),
+            isLogicalMultiCamera = false,
+            hasFlash = hasFlash,
+            physicalCameraId = physicalId,
+        )
+    }.onFailure { Log.w(TAG, "Could not describe physical camera $physicalId", it) }.getOrNull()
 
     private fun describeLens(
         info: CameraInfo,
