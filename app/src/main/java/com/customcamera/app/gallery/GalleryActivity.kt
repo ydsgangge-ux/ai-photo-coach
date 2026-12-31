@@ -7,6 +7,8 @@ import android.util.AttributeSet
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -20,12 +22,16 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.customcamera.app.R
+import com.customcamera.app.core.MediaNaming
 import com.customcamera.app.core.TimeFormat
 import com.customcamera.app.databinding.ActivityGalleryBinding
 import com.customcamera.app.databinding.ItemGalleryBinding
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.text.DateFormat
 import java.util.Date
 
@@ -35,12 +41,27 @@ class GalleryActivity : AppCompatActivity() {
     private lateinit var binding: ActivityGalleryBinding
     private val repository by lazy { MediaRepository.get(this) }
     private lateinit var adapter: GalleryAdapter
+    private var importing = false
+
+    private val importVideoLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importVideo(uri)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityGalleryBinding.inflate(layoutInflater)
         setContentView(binding.root)
         binding.toolbar.setNavigationOnClickListener { finish() }
+        binding.toolbar.inflateMenu(R.menu.menu_gallery)
+        binding.toolbar.setOnMenuItemClickListener { menuItem ->
+            when (menuItem.itemId) {
+                R.id.action_import_video -> {
+                    importVideoLauncher.launch(arrayOf("video/*"))
+                    true
+                }
+                else -> false
+            }
+        }
 
         val minCell = resources.displayMetrics.density * MIN_CELL_DP
         val span = (resources.displayMetrics.widthPixels / minCell).toInt().coerceIn(3, 8)
@@ -71,6 +92,33 @@ class GalleryActivity : AppCompatActivity() {
                 reload()
                 @OptIn(kotlinx.coroutines.FlowPreview::class)
                 repository.changes().debounce(300).collect { reload() }
+            }
+        }
+    }
+
+    private fun importVideo(uri: android.net.Uri) {
+        if (importing) return
+        importing = true
+        Toast.makeText(this, R.string.gallery_importing, Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    MediaStoreHelper.publish(
+                        contentResolver,
+                        MediaStoreHelper.target(MediaNaming.Kind.VIDEO, Date()),
+                    ) { out ->
+                        contentResolver.openInputStream(uri)?.use { it.copyTo(out) }
+                            ?: throw IOException("Cannot open " + uri)
+                    }
+                }
+            }
+            importing = false
+            val saved = result.getOrNull()
+            if (saved != null) {
+                Toast.makeText(this@GalleryActivity, R.string.gallery_import_done, Toast.LENGTH_SHORT).show()
+                startActivity(Intent(this@GalleryActivity, MediaViewerActivity::class.java).setData(saved))
+            } else {
+                Toast.makeText(this@GalleryActivity, R.string.gallery_import_failed, Toast.LENGTH_SHORT).show()
             }
         }
     }

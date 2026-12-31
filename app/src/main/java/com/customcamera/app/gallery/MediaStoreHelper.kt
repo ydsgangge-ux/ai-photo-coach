@@ -63,6 +63,10 @@ object MediaStoreHelper {
     fun stereoTarget(time: Date): Target =
         target("SBS_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(time) + ".jpg", MediaNaming.Kind.PHOTO, time.time)
 
+    /** Insert target for a generated side-by-side 3D video. */
+    fun stereoVideoTarget(time: Date): Target =
+        target("SBS_VID_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(time) + ".mp4", MediaNaming.Kind.VIDEO, time.time)
+
     private fun target(name: String, kind: MediaNaming.Kind, dateTaken: Long): Target {
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)

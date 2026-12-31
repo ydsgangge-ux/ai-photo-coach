@@ -1,9 +1,12 @@
 package com.customcamera.app.coach.stereo
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.Rect
+import android.media.Image
 import android.media.MediaCodec
+import android.media.MediaExtractor
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -15,6 +18,7 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES20
+import android.net.Uri
 import android.opengl.GLUtils
 import android.util.Log
 import androidx.annotation.WorkerThread
@@ -49,6 +53,9 @@ object StereoVideoProcessor {
     private const val MAX_DIM = 720
     private const val MAX_FRAMES = 45
     private const val BIT_RATE = 3_500_000
+    private const val LONG_MAX_DIM = 960
+    private const val LONG_BIT_RATE = 6_000_000
+    private const val LONG_FPS = 24
     private const val MIME = "video/avc"
     private const val TAG = "StereoVideoProcessor"
     private const val INNER_R2 = 0.45f * 0.45f
@@ -274,6 +281,305 @@ object StereoVideoProcessor {
             runCatching { first?.recycle() }
             if (!completed) runCatching { output.delete() }
         }
+    }
+
+    /**
+     * Long-video path: sequential MediaExtractor + MediaCodec decode (no per-frame
+     * seeking), GPU SBS warp, hardware H.264 encode and compressed audio passthrough.
+     */
+    @WorkerThread
+    fun processLongVideo(
+        context: Context,
+        uri: Uri,
+        output: File,
+        parallaxFraction: Float = DEFAULT_PARALLAX,
+        onProgress: (Float) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ) {
+        val videoExtractor = MediaExtractor()
+        var audioExtractor: MediaExtractor? = null
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        var muxer: MediaMuxer? = null
+        var egl: EglEnv? = null
+        var completed = false
+        try {
+            stage("open video") { videoExtractor.setDataSource(context, uri, null) }
+            var videoTrack = -1
+            var audioTrack = -1
+            var videoFormat: MediaFormat? = null
+            for (i in 0 until videoExtractor.trackCount) {
+                val f = videoExtractor.getTrackFormat(i)
+                val trackMime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                if (trackMime.startsWith("video/") && videoTrack < 0) {
+                    videoTrack = i
+                    videoFormat = f
+                } else if (trackMime.startsWith("audio/") && audioTrack < 0) {
+                    audioTrack = i
+                }
+            }
+            val sourceFormat = videoFormat ?: throw StereoVideoException("no video track")
+            val sourceMime = sourceFormat.getString(MediaFormat.KEY_MIME) ?: throw StereoVideoException("no video mime")
+            val srcW = sourceFormat.getInteger(MediaFormat.KEY_WIDTH)
+            val srcH = sourceFormat.getInteger(MediaFormat.KEY_HEIGHT)
+            val rotation = runCatching { sourceFormat.getInteger("rotation-degrees") }.getOrDefault(0)
+            val normRotation = ((rotation % 360) + 360) % 360
+            val uprightW = if (normRotation == 90 || normRotation == 270) srcH else srcW
+            val uprightH = if (normRotation == 90 || normRotation == 270) srcW else srcH
+            val durationUs = runCatching { sourceFormat.getLong(MediaFormat.KEY_DURATION) }.getOrDefault(0L)
+
+            val scale = min(1f, LONG_MAX_DIM.toFloat() / max(uprightW, uprightH))
+            val viewW = align16((uprightW * scale).roundToInt().coerceAtLeast(16))
+            val viewH = align16((uprightH * scale).roundToInt().coerceAtLeast(16))
+            val outW = viewW * 2
+            val outH = viewH
+            val frac = parallaxFraction.coerceIn(MIN_PARALLAX, MAX_PARALLAX)
+
+            val format = MediaFormat.createVideoFormat(MIME, outW, outH).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, LONG_BIT_RATE)
+                setInteger(MediaFormat.KEY_FRAME_RATE, LONG_FPS)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+            val enc = stage("encoder configure " + outW + "x" + outH) {
+                MediaCodec.createEncoderByType(MIME).also {
+                    encoder = it
+                    it.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
+            }
+            val inputSurface = stage("encoder input surface") { enc.createInputSurface() }
+            stage("encoder start") { enc.start() }
+            val mux = stage("muxer create") {
+                MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).also { muxer = it }
+            }
+            val state = MuxState()
+            var audioMuxTrack = -1
+            if (audioTrack >= 0) {
+                runCatching {
+                    val ae = MediaExtractor()
+                    audioExtractor = ae
+                    ae.setDataSource(context, uri, null)
+                    ae.selectTrack(audioTrack)
+                    audioMuxTrack = mux.addTrack(ae.getTrackFormat(audioTrack))
+                }.onFailure { Log.w(TAG, "audio track unavailable", it) }
+            }
+            egl = stage("egl setup") { EglEnv.create(inputSurface) }
+            val program = stage("shader build") { buildProgram() }
+            val textureId = stage("texture create") { createTexture() }
+            fun directFloats(vararg values: Float): FloatBuffer {
+                val buffer = ByteBuffer.allocateDirect(values.size * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer()
+                buffer.put(values).position(0)
+                return buffer
+            }
+            val positions = directFloats(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+            val uvs = directFloats(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
+            val aPos = GLES20.glGetAttribLocation(program, "aPos")
+            val aUv = GLES20.glGetAttribLocation(program, "aUv")
+            val uTex = GLES20.glGetUniformLocation(program, "uTex")
+            val uDir = GLES20.glGetUniformLocation(program, "uDir")
+            val uShift = GLES20.glGetUniformLocation(program, "uShift")
+            val uCrop = GLES20.glGetUniformLocation(program, "uCrop")
+            val uCenter = GLES20.glGetUniformLocation(program, "uCenter")
+            val uRadius = GLES20.glGetUniformLocation(program, "uRadius")
+            if (aPos < 0 || aUv < 0) throw StereoVideoException("shader attribute missing")
+
+            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+            GLES20.glDisable(GLES20.GL_BLEND)
+            GLES20.glUseProgram(program)
+            GLES20.glUniform1i(uTex, 0)
+            GLES20.glUniform1f(uShift, frac)
+            GLES20.glUniform1f(uCrop, frac + 0.002f)
+
+            val dec = stage("decoder configure") {
+                MediaCodec.createDecoderByType(sourceMime).also {
+                    decoder = it
+                    it.configure(sourceFormat, null, null, 0)
+                    it.start()
+                }
+            }
+            videoExtractor.selectTrack(videoTrack)
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var firstFrame = true
+            var lastRenderedPts = -1L
+            val minIntervalUs = 1_000_000L / LONG_FPS
+            while (!outputDone) {
+                if (isCancelled()) throw StereoVideoException("cancelled")
+                if (!inputDone) {
+                    val inIndex = dec.dequeueInputBuffer(10_000)
+                    if (inIndex >= 0) {
+                        val buf = dec.getInputBuffer(inIndex)
+                        if (buf == null) {
+                            dec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            buf.clear()
+                            val sampleSize = videoExtractor.readSampleData(buf, 0)
+                            if (sampleSize < 0) {
+                                dec.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                dec.queueInputBuffer(inIndex, 0, sampleSize, videoExtractor.sampleTime, 0)
+                                videoExtractor.advance()
+                            }
+                        }
+                    }
+                }
+                val outIndex = dec.dequeueOutputBuffer(info, 10_000)
+                when {
+                    outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
+                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
+                    outIndex >= 0 -> {
+                        val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                        val hasFrame = info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                        if (hasFrame) {
+                            val pts = info.presentationTimeUs
+                            val shouldRender = firstFrame || (pts > lastRenderedPts && pts - lastRenderedPts >= minIntervalUs)
+                            if (shouldRender) {
+                                val image = dec.getOutputImage(outIndex)
+                                if (image == null) {
+                                    dec.releaseOutputBuffer(outIndex, false)
+                                    throw StereoVideoException("decoder returned no image")
+                                }
+                                val raw = yuvToBitmap(image)
+                                image.close()
+                                val bitmap = rotateIfNeeded(raw, normRotation)
+                                if (firstFrame) {
+                                    val face = detectLargestFace(bitmap)
+                                    val cx = face?.let { ((it.left + it.right) / 2f) / bitmap.width } ?: 0.5f
+                                    val cy = face?.let { (it.bottom + it.height() * 1.2f) / bitmap.height } ?: 0.5f
+                                    val rx = face?.let { max(it.width() * 2.2f, bitmap.width * 0.22f) / bitmap.width } ?: 0.38f
+                                    val ry = face?.let { max(it.height() * 3.2f, bitmap.height * 0.30f) / bitmap.height } ?: 0.48f
+                                    GLES20.glUniform2f(uCenter, cx, cy)
+                                    GLES20.glUniform2f(uRadius, rx, ry)
+                                    firstFrame = false
+                                }
+                                stage("render frame") {
+                                    GLES20.glClearColor(0f, 0f, 0f, 1f)
+                                    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+                                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+                                    GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 8, positions)
+                                    GLES20.glEnableVertexAttribArray(aPos)
+                                    GLES20.glVertexAttribPointer(aUv, 2, GLES20.GL_FLOAT, false, 8, uvs)
+                                    GLES20.glEnableVertexAttribArray(aUv)
+                                    GLES20.glViewport(0, 0, viewW, viewH)
+                                    GLES20.glUniform1f(uDir, -1f)
+                                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                                    GLES20.glViewport(viewW, 0, viewW, viewH)
+                                    GLES20.glUniform1f(uDir, 1f)
+                                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                                    val glError = GLES20.glGetError()
+                                    if (glError != GLES20.GL_NO_ERROR) throw IllegalStateException("GL error 0x" + Integer.toHexString(glError))
+                                    egl.setPresentationTime(pts * 1000L)
+                                    if (!egl.swapBuffers()) throw IllegalStateException("eglSwapBuffers failed")
+                                }
+                                drainEncoder(enc, mux, state, endOfStream = false)
+                                lastRenderedPts = pts
+                                if (durationUs > 0) onProgress((pts.toFloat() / durationUs).coerceIn(0f, 1f))
+                                bitmap.recycle()
+                            }
+                        }
+                        dec.releaseOutputBuffer(outIndex, false)
+                        if (eos) outputDone = true
+                    }
+                }
+            }
+            if (firstFrame) throw StereoVideoException("decoder produced no frames")
+            stage("encoder finish") {
+                enc.signalEndOfInputStream()
+                val eos = drainEncoder(enc, mux, state, endOfStream = true)
+                if (!state.started || !eos) {
+                    throw IllegalStateException("encoder did not finish (started=" + state.started + ", eos=" + eos + ")")
+                }
+            }
+            if (audioExtractor != null && audioMuxTrack >= 0 && state.started) {
+                try {
+                    val ae = audioExtractor!!
+                    val buf = ByteBuffer.allocate(256 * 1024)
+                    val bi = MediaCodec.BufferInfo()
+                    while (true) {
+                        if (isCancelled()) throw StereoVideoException("cancelled")
+                        buf.clear()
+                        val size = ae.readSampleData(buf, 0)
+                        if (size < 0) break
+                        bi.offset = 0
+                        bi.size = size
+                        bi.presentationTimeUs = ae.sampleTime
+                        bi.flags = 0
+                        mux.writeSampleData(audioMuxTrack, buf, bi)
+                        ae.advance()
+                    }
+                } catch (e: StereoVideoException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "audio copy failed", e)
+                }
+            }
+            stage("muxer finish") { mux.stop() }
+            onProgress(1f)
+            completed = true
+        } finally {
+            runCatching { egl?.release() }
+            runCatching { decoder?.stop() }
+            runCatching { decoder?.release() }
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
+            runCatching { muxer?.release() }
+            runCatching { videoExtractor.release() }
+            runCatching { audioExtractor?.release() }
+            if (!completed) runCatching { output.delete() }
+        }
+    }
+
+    private fun yuvToBitmap(image: Image): Bitmap {
+        val crop = image.cropRect
+        val left = crop.left
+        val top = crop.top
+        val w = crop.width()
+        val h = crop.height()
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+        val yBuf = yPlane.buffer
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+        val yRow = yPlane.rowStride
+        val uRow = uPlane.rowStride
+        val vRow = vPlane.rowStride
+        val yPix = yPlane.pixelStride
+        val uPix = uPlane.pixelStride
+        val vPix = vPlane.pixelStride
+        val pixels = IntArray(w * h)
+        var idx = 0
+        for (row in 0 until h) {
+            var yPos = (top + row) * yRow + left * yPix
+            val uvRow = (top + row) / 2
+            var uPos = uvRow * uRow + (left / 2) * uPix
+            var vPos = uvRow * vRow + (left / 2) * vPix
+            for (col in 0 until w) {
+                val y = yBuf.get(yPos).toInt() and 0xFF
+                val u = (uBuf.get(uPos).toInt() and 0xFF) - 128
+                val v = (vBuf.get(vPos).toInt() and 0xFF) - 128
+                var r = y + ((1436 * v) shr 10)
+                var g = y - ((352 * u + 731 * v) shr 10)
+                var b = y + ((1815 * u) shr 10)
+                if (r < 0) r = 0 else if (r > 255) r = 255
+                if (g < 0) g = 0 else if (g > 255) g = 255
+                if (b < 0) b = 0 else if (b > 255) b = 255
+                pixels[idx++] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                yPos += yPix
+                if ((col and 1) == 1) {
+                    uPos += uPix
+                    vPos += vPix
+                }
+            }
+        }
+        return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
     }
 
     private inline fun <T> stage(name: String, block: () -> T): T = try {

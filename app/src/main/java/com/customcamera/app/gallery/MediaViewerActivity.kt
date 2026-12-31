@@ -1,9 +1,12 @@
 package com.customcamera.app.gallery
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.RectF
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -26,6 +29,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import com.customcamera.app.R
+import com.customcamera.app.coach.stereo.StereoExportService
 import com.customcamera.app.coach.stereo.StereoVideoProcessor
 import com.customcamera.app.core.ExposureMath
 import com.customcamera.app.core.TimeFormat
@@ -54,6 +58,12 @@ class MediaViewerActivity : AppCompatActivity() {
     private lateinit var adapter: PageAdapter
     private var chromeVisible = true
     private var stereoMotionBusy = false
+    private var pendingVideoExport: MediaItem? = null
+
+    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        pendingVideoExport?.let { startVideoExport(it) }
+        pendingVideoExport = null
+    }
 
     /** In-app crop & rotate: on success, reload and show the new copy. */
     private val editorLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -84,7 +94,7 @@ class MediaViewerActivity : AppCompatActivity() {
                     true
                 }
                 R.id.action_stereo -> {
-                    current()?.takeUnless { item -> item.isVideo }?.let(::openStereo)
+                    current()?.let(::openStereo)
                     true
                 }
                 else -> false
@@ -120,6 +130,17 @@ class MediaViewerActivity : AppCompatActivity() {
      * 3D SBS motion photo on the GPU and saved beside the original.
      */
     private fun openStereo(item: MediaItem) {
+        if (item.isVideo) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingVideoExport = item
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                startVideoExport(item)
+            }
+            return
+        }
         if (stereoMotionBusy) return
         lifecycleScope.launch {
             val motion = withContext(Dispatchers.IO) { MotionPhoto.isMotionPhoto(contentResolver, item.uri) }
@@ -181,13 +202,18 @@ class MediaViewerActivity : AppCompatActivity() {
 
     private fun current(): MediaItem? = items.getOrNull(binding.pager.currentItem)
 
+    private fun startVideoExport(item: MediaItem) {
+        StereoExportService.start(this, item.uri)
+        Toast.makeText(this, R.string.stereo_video_started, Toast.LENGTH_SHORT).show()
+    }
+
     private fun updateTitle() {
         val item = current()
         binding.toolbar.title = item?.let { DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(it.dateTaken)) }
         binding.toolbar.subtitle = item?.let { DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it.dateTaken)) }
         binding.editButton.isVisible = item?.isVideo == false
         binding.cropButton.isVisible = item?.isVideo == false
-        binding.toolbar.menu.findItem(R.id.action_stereo)?.isVisible = item != null && !item.isVideo
+        binding.toolbar.menu.findItem(R.id.action_stereo)?.isVisible = item != null
     }
 
     private fun updateEmptyState() {
