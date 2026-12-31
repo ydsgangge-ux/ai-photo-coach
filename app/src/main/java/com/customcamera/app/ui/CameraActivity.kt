@@ -49,6 +49,7 @@ import com.customcamera.app.R
 import com.customcamera.app.camera.CameraController
 import com.customcamera.app.camera.CameraEvent
 import com.customcamera.app.camera.CameraState
+import com.customcamera.app.camera.LensDescriptor
 import com.customcamera.app.camera.RecordingStatus
 import com.customcamera.app.coach.CoachUiState
 import com.customcamera.app.coach.burst.PickReason
@@ -79,6 +80,8 @@ import com.customcamera.app.core.TimerOption
 import com.customcamera.app.core.VideoQualityOption
 import com.customcamera.app.core.ViewfinderGeometry
 import com.customcamera.app.core.VolumeKeyAction
+import com.customcamera.app.core.LensMath
+import com.customcamera.app.core.LensMath.LensCategory
 import com.customcamera.app.core.ZoomMath
 import com.customcamera.app.databinding.ActivityCameraBinding
 import com.customcamera.app.gallery.MediaRepository
@@ -730,7 +733,9 @@ class CameraActivity : AppCompatActivity() {
             if (mode == CaptureMode.DUAL && previous != null) Toast.makeText(this, R.string.dual_hint, Toast.LENGTH_SHORT).show()
         }
         // DUAL reports its main camera; it must not overwrite the user's normal camera choice.
-        if (previous?.currentCameraId != state.currentCameraId && state.currentCameraId != null && mode != CaptureMode.DUAL) {
+        val lensChanged = previous != null &&
+            (previous.currentLensKey != state.currentLensKey || previous.currentCameraId != state.currentCameraId)
+        if (lensChanged && state.currentCameraId != null && mode != CaptureMode.DUAL) {
             settings.lastFacingFront = state.isFront
             settings.lastCameraId = controller.selectedCameraId
         }
@@ -815,7 +820,7 @@ class CameraActivity : AppCompatActivity() {
         )
         binding.coachButton.alpha = if (settings.coachEnabled) 1f else 0.65f
 
-        val hasLensChoices = state.lenses.size > 1
+        val hasLensChoices = hasLensChoices(state)
         binding.lensButton.isVisible = hasLensChoices && mode != CaptureMode.DUAL &&
             !(recording && mode == CaptureMode.MOTION)
         binding.settingsButton.isVisible = !recording && !secureLaunch
@@ -1285,11 +1290,17 @@ class CameraActivity : AppCompatActivity() {
             binding.portraitRow.addView(chip)
         }
         lensApplyChip = styleChip(getString(R.string.portrait_apply_lens, "2x")) {
-            val zoom = lastCoachState?.portraitCard?.takeIf { it.needsSwitch }?.recommendedZoom ?: return@styleChip
-            controller.setZoomRatio(zoom)
+            val card = lastCoachState?.portraitCard?.takeIf { it.needsSwitch } ?: return@styleChip
+            val lensKey = card.recommendedLensKey
+            if (lensKey != null) {
+                controller.selectCamera(lensKey)
+                controller.setZoomRatio(1f)
+            } else {
+                controller.setZoomRatio(card.recommendedZoom)
+            }
             Toast.makeText(
                 this,
-                getString(R.string.portrait_apply_toast, ZoomMath.format(zoom)),
+                getString(R.string.portrait_apply_toast, LensMath.formatOpticalZoom(card.recommendedZoom)),
                 Toast.LENGTH_SHORT,
             ).show()
         }.also {
@@ -1347,7 +1358,7 @@ class CameraActivity : AppCompatActivity() {
             val recommend = card != null && card.needsSwitch
             chip.isVisible = recommend
             if (recommend) {
-                chip.text = getString(R.string.portrait_apply_lens, ZoomMath.format(card.recommendedZoom))
+                chip.text = getString(R.string.portrait_apply_lens, LensMath.formatOpticalZoom(card.recommendedZoom))
                 chip.isSelected = true
                 chip.alpha = 1f
             }
@@ -1481,6 +1492,11 @@ class CameraActivity : AppCompatActivity() {
             is CameraEvent.CameraFallback -> Toast.makeText(
                 this, getString(R.string.camera_fallback, event.failedCameraId ?: "default", event.boundCameraId), Toast.LENGTH_LONG,
             ).show()
+            is CameraEvent.LensFallback -> {
+                val bound = controller.state.value.lenses.firstOrNull { it.key == event.boundKey }
+                val label = bound?.let { lensDisplayLabel(it) } ?: event.boundKey
+                Toast.makeText(this, getString(R.string.lens_fallback, label), Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -1691,9 +1707,10 @@ class CameraActivity : AppCompatActivity() {
                     PickReason.SMILE -> R.string.burst_reason_smile
                 },
             )
+            val bestShotNumber = pick.index + 1
             MaterialAlertDialogBuilder(this@CameraActivity)
                 .setTitle(getString(R.string.burst_best_title, total))
-                .setMessage(getString(R.string.burst_best_body, pick.index + 1, reason))
+                .setMessage(getString(R.string.burst_best_body).format(java.util.Locale.getDefault(), bestShotNumber, reason))
                 .setPositiveButton(R.string.burst_view) { _, _ ->
                     startActivity(Intent(this@CameraActivity, MediaViewerActivity::class.java).setData(uris[pick.index]))
                 }
@@ -1861,46 +1878,29 @@ class CameraActivity : AppCompatActivity() {
         val recording = st.recording != RecordingStatus.IDLE
         // Video keeps a persistent recording across camera switches; other modes do not.
         if (recording && st.mode != CaptureMode.VIDEO) return
-        fun label(lens: com.customcamera.app.camera.LensDescriptor): String {
-            val facing = getString(if (lens.isFront) R.string.lens_front else R.string.lens_back)
-            val category = getString(
-                when (lens.category) {
-                    com.customcamera.app.core.LensMath.LensCategory.ULTRA_WIDE -> R.string.lens_ultra_wide
-                    com.customcamera.app.core.LensMath.LensCategory.WIDE -> R.string.lens_wide
-                    com.customcamera.app.core.LensMath.LensCategory.STANDARD -> R.string.lens_standard
-                    com.customcamera.app.core.LensMath.LensCategory.TELEPHOTO -> R.string.lens_tele
-                },
-            )
-            val displayId = lens.physicalCameraId ?: lens.cameraId
-            var text = lens.equivalentFocalMm?.let { getString(R.string.lens_item_focal, facing, category, it, displayId) }
-                ?: getString(R.string.lens_item, facing, category, displayId)
-            if (lens.physicalCameraId != null) text += " (${getString(R.string.lens_physical)})"
-            else if (lens.isLogicalMultiCamera) text += " (${getString(R.string.lens_multi)})"
-            return text
-        }
         val entries = mutableListOf<Pair<String?, String>>()
-        val backPrimary = st.lenses.filter { !it.isFront && it.physicalCameraId == null }
-        val backPhysical = st.lenses.filter { !it.isFront && it.physicalCameraId != null }
-        val frontPrimary = st.lenses.filter { it.isFront && it.physicalCameraId == null }
-        val frontPhysical = st.lenses.filter { it.isFront && it.physicalCameraId != null }
-        if (backPrimary.isNotEmpty() || backPhysical.isNotEmpty()) {
-            entries += null to getString(R.string.lens_default_back)
-            if (backPrimary.size > 1) backPrimary.forEach { entries += it.selectionId to label(it) }
-            backPhysical.forEach { entries += it.selectionId to label(it) }
-        }
-        if (frontPrimary.isNotEmpty() || frontPhysical.isNotEmpty()) {
-            entries += FRONT_DEFAULT to getString(R.string.lens_default_front)
-            if (frontPrimary.size > 1) frontPrimary.forEach { entries += it.selectionId to label(it) }
-            frontPhysical.forEach { entries += it.selectionId to label(it) }
-        }
+        val lensEntries = selectableLensEntries(st)
+        appendLensSection(
+            entries = entries,
+            lenses = lensEntries.filter { !it.isFront },
+            containers = st.lenses.filter { it.selectable && !it.isFront && it.isLogicalContainer },
+            defaultKey = null,
+            defaultLabel = getString(R.string.lens_default_back),
+        )
+        appendLensSection(
+            entries = entries,
+            lenses = lensEntries.filter { it.isFront },
+            containers = st.lenses.filter { it.selectable && it.isFront && it.isLogicalContainer },
+            defaultKey = FRONT_DEFAULT,
+            defaultLabel = getString(R.string.lens_default_front),
+        )
         if (entries.isEmpty()) return
-        val selectedId = controller.selectedCameraId
-        val checked = entries.indexOfFirst { (id, _) ->
-            when {
-                selectedId != null -> id == selectedId
-                st.isFront -> id == FRONT_DEFAULT
-                else -> id == null
-            }
+        val currentKey = st.currentLensKey
+        val currentIndex = entries.indexOfFirst { (id, _) -> id != null && id != FRONT_DEFAULT && id == currentKey }
+        val checked = if (currentIndex >= 0) {
+            currentIndex
+        } else {
+            entries.indexOfFirst { (id, _) -> if (st.isFront) id == FRONT_DEFAULT else id == null }.coerceAtLeast(0)
         }
         MaterialAlertDialogBuilder(this)
             .setTitle(if (recording) R.string.lens_picker_title_recording else R.string.lens_picker_title)
@@ -1916,6 +1916,67 @@ class CameraActivity : AppCompatActivity() {
             .setNegativeButton(R.string.cancel, null)
             .show()
     }
+
+    /** True only when at least one facing has a real lens choice (front/back alone is the flip button). */
+    private fun hasLensChoices(state: CameraState): Boolean {
+        val selectable = state.lenses.filter { it.selectable }
+        return listOf(true, false).any { front ->
+            val explicit = selectable.filter { it.isFront == front && !it.isLogicalContainer }
+            val containers = selectable.filter { it.isFront == front && it.isLogicalContainer }
+            val list = explicit.ifEmpty { containers }
+            list.size > 1 || (explicit.isNotEmpty() && containers.isNotEmpty())
+        }
+    }
+
+    /**
+     * Adds one facing's options. The default/auto entry is only added when there is an actual choice;
+     * with a single exposed lens it would duplicate the same lens.
+     */
+    private fun appendLensSection(
+        entries: MutableList<Pair<String?, String>>,
+        lenses: List<LensDescriptor>,
+        containers: List<LensDescriptor>,
+        defaultKey: String?,
+        defaultLabel: String,
+    ) {
+        val list = lenses.ifEmpty { containers }
+        if (list.isEmpty()) return
+        val showDefault = list.size > 1 || (lenses.isNotEmpty() && containers.isNotEmpty())
+        if (showDefault) entries += defaultKey to defaultLabel
+        list.forEach { entries += it.key to lensDisplayLabel(it) }
+    }
+
+    /** Selectable non-container lenses; logical multi-camera containers are represented by the default option. */
+    private fun selectableLensEntries(state: CameraState): List<LensDescriptor> {
+        val selectable = state.lenses.filter { it.selectable }
+        val entries = selectable.filter { !it.isLogicalContainer }
+        return entries.ifEmpty { selectable }
+    }
+
+    /** Category + optical ratio + equivalent focal, keeping equivalent focal distinct from optical zoom. */
+    private fun lensDisplayLabel(lens: LensDescriptor): String {
+        val title = when (lens.category) {
+            LensCategory.FRONT -> getString(R.string.lens_front)
+            LensCategory.ULTRA_WIDE -> getString(R.string.lens_back) + " · " + getString(R.string.lens_ultra_wide)
+            LensCategory.MAIN -> getString(R.string.lens_back) + " · " + getString(R.string.lens_main)
+            LensCategory.TELEPHOTO -> getString(R.string.lens_back) + " · " + getString(R.string.lens_tele)
+            LensCategory.PERISCOPE_TELEPHOTO -> getString(R.string.lens_back) + " · " + getString(R.string.lens_periscope)
+            LensCategory.MACRO -> getString(R.string.lens_back) + " · " + getString(R.string.lens_macro)
+            LensCategory.UNKNOWN -> getString(R.string.lens_back) + " · " + getString(R.string.lens_unknown)
+        }
+        val parts = mutableListOf(title)
+        if (!lens.isFront) {
+            lens.opticalZoom?.let { parts += LensMath.formatOpticalZoom(it) }
+        }
+        lens.equivalentFocalMm?.let { parts += getString(R.string.lens_equivalent_focal, it) }
+        when {
+            lens.equivalentFocalMm == null -> parts += getString(R.string.lens_focal_unknown)
+            !lens.isFront && lens.opticalZoom == null -> parts += getString(R.string.lens_zoom_unknown)
+        }
+        if (lens.isPhysicalLens && lens.standaloneCameraId == null) parts += getString(R.string.lens_physical)
+        return parts.joinToString(" · ")
+    }
+
 
     private fun cycleVideoQuality() {
         val options = VideoQualityOption.entries.let { all ->

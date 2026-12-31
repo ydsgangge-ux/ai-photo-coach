@@ -25,7 +25,7 @@
             app:summary="@string/pref_histogram_summary"
             app:title="@string/pref_histogram" />
         <SwitchPreferenceCompat
-            app:defaultValue="true"
+            app:defaultValue="false"
             app:iconSpaceReserved="false"
             app:key="pref_focus_peaking"
             app:summary="@string/pref_focus_peaking_summary"
@@ -183,6 +183,11 @@
     </PreferenceCategory>
 
     <PreferenceCategory app:title="@string/settings_cat_about" app:iconSpaceReserved="false">
+        <Preference
+            app:iconSpaceReserved="false"
+            app:key="about_diagnostics"
+            app:summary="@string/pref_diagnostics_summary"
+            app:title="@string/pref_diagnostics" />
         <Preference
             app:iconSpaceReserved="false"
             app:key="about_version"

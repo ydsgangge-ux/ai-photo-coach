@@ -159,4 +159,57 @@ class PortraitAdvisorTest {
         assertTrue(d.needsSwitch)
         assertEquals(FillNeed.SOFT, d.fill)
     }
+
+    @Test
+    fun realLensesDrivePortraitRecommendationAndSwitchKey() {
+        val lenses = listOf(
+            PortraitLens("0#uw", equivalentFocalMm = 13, opticalZoom = 0.54f),
+            PortraitLens("0#main", equivalentFocalMm = 24, opticalZoom = 1f),
+            PortraitLens("0#tele", equivalentFocalMm = 72, opticalZoom = 3f),
+        )
+        val d = PortraitAdvisor.advise(
+            PortraitInput(
+                shot = PortraitShot.HALF,
+                distanceMeters = 2.5f,
+                currentZoom = 1f,
+                minZoom = 1f,
+                maxZoom = 5f,
+                background = BackgroundKind.BUSY,
+                light = LightDirection.SOFT,
+                availableLenses = lenses,
+                currentLensKey = "0#main",
+                currentFocalMm = 24f,
+            ),
+        )
+        assertEquals(LensRole.TELE_3X, d.recommendedRole)
+        assertEquals("0#tele", d.recommendedLensKey)
+        assertTrue(d.needsSwitch)
+        assertEquals(3f, d.recommendedZoom, 0.01f)
+        assertNotNull(d.stepBackMeters)
+    }
+
+    @Test
+    fun realLensesWithoutTelephotoDoNotUseDigitalZoomAsLens() {
+        val lenses = listOf(
+            PortraitLens("0#main", equivalentFocalMm = 24, opticalZoom = 1f),
+            PortraitLens("0#uw", equivalentFocalMm = 13, opticalZoom = 0.54f),
+        )
+        val d = PortraitAdvisor.advise(
+            PortraitInput(
+                shot = PortraitShot.CLOSEUP,
+                distanceMeters = 1.2f,
+                currentZoom = 1f,
+                minZoom = 0.6f,
+                maxZoom = 8f,
+                background = BackgroundKind.CLEAN,
+                light = LightDirection.SOFT,
+                availableLenses = lenses,
+                currentLensKey = "0#main",
+                currentFocalMm = 24f,
+            ),
+        )
+        assertEquals(LensRole.MAIN, d.recommendedRole)
+        assertEquals("0#main", d.recommendedLensKey)
+        assertFalse(d.needsSwitch)
+    }
 }

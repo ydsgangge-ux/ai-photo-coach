@@ -72,6 +72,7 @@ import androidx.lifecycle.Observer
 import com.customcamera.app.BuildConfig
 import com.customcamera.app.R
 import com.customcamera.app.coach.CoachEngine
+import com.customcamera.app.coach.portrait.PortraitLens
 import com.customcamera.app.core.AspectOption
 import com.customcamera.app.core.BarcodeDecoder
 import com.customcamera.app.core.CaptureMode
@@ -149,9 +150,16 @@ class CameraController(
     private var cameraStateObserver: Observer<XCameraState>? = null
     private var observedInfo: CameraInfo? = null
 
-    /** Explicit camera from the lens picker; null = platform default for the facing. */
-    private var requestedCameraId: String? = null
-    private var requestedPhysicalCameraId: String? = null
+    /** Explicit lens from the lens picker; null = platform default for the facing. */
+    private var requestedLens: LensSelection? = null
+    /** Latest discovered inventory (real lenses + diagnostics source). */
+    private var inventory: LensInventory = LensInventory.EMPTY
+    /** Actual bound lens descriptor and selector type (truth for UI/diagnostics). */
+    private var boundLens: LensDescriptor? = null
+    private var boundSelectorType: String? = null
+    private var lastRequestedLensKey: String? = null
+    private var lastSwitchFailure: String? = null
+    @Volatile private var activePhysicalId: String? = null
     private var targetRotation: Int = Surface.ROTATION_0
 
     /**
@@ -204,6 +212,15 @@ class CameraController(
 
     private data class DualPair(val back: CameraInfo, val front: CameraInfo)
 
+    /** Actual Camera2 result of one bind attempt. */
+    private data class BindResult(
+        val logicalCameraId: String,
+        val physicalCameraId: String?,
+        val lensKey: String?,
+        val selectorType: String,
+        val lens: LensDescriptor?,
+    )
+
     /** Identifies a VideoCapture configuration so it is only rebuilt when it changes. */
     private data class VideoConfig(
         val quality: VideoQualityOption,
@@ -220,20 +237,16 @@ class CameraController(
      * @return false if no camera could be bound at all.
      */
     suspend fun start(mode: CaptureMode, front: Boolean, cameraId: String?, flash: FlashOption, aspect: AspectOption, hdr: Boolean): Boolean {
+        HiddenCameraSupport.configure(context)
         val p = ProcessCameraProvider.getInstance(context).await()
         provider = p
         loadExtensionsInBackground(p)
-        val (savedParent, savedPhysical) = parseSelectionKey(cameraId)
-        val savedParentInfo = savedParent?.let { id -> p.availableCameraInfos.firstOrNull { idOf(it) == id } }
-        if (savedParentInfo != null &&
-            (savedPhysical == null || physicalInfoOf(savedParentInfo, savedPhysical) != null)
-        ) {
-            requestedCameraId = savedParent
-            requestedPhysicalCameraId = savedPhysical
-        } else {
-            requestedCameraId = null
-            requestedPhysicalCameraId = null
-        }
+        val discovered = LensDiscovery.discover(context, p)
+        inventory = discovered
+        lastSwitchFailure = null
+        // Restore a saved lens key only when discovery still reports it as a selectable real lens.
+        val savedLens = cameraId?.let { key -> discovered.lenses.firstOrNull { it.key == key && it.selectable } }
+        requestedLens = savedLens?.selection
         dualPair = findDualPair(p)
         nonDualFront = front
         _state.update {
@@ -244,7 +257,8 @@ class CameraController(
                 flash = flashFor(mode, flash),
                 aspect = aspect,
                 hdrEnabled = hdr,
-                lenses = describeLenses(p.availableCameraInfos),
+                lenses = discovered.lenses,
+                diagnostics = discovered.toDiagnostics(),
                 pipCorner = settings.pipCorner,
                 dualFrontMain = settings.dualFrontMain,
                 manual = savedManual(),
@@ -325,8 +339,13 @@ class CameraController(
         if (st.hdrEnabled && st.hdrAvailable && recording == null) rebind()
     }
 
-    /** Cached extension modes for a camera key (Camera2 id or default-facing key); never blocks. */
-    private fun supportedExtensions(key: String): Set<Int> = extensionCache[key].orEmpty()
+    /**
+     * Cached extension modes for a camera key (Camera2 id or default-facing key); never blocks.
+     * Physical sub-lens keys are never cached: CameraX extensions bind to the logical camera,
+     * so selecting a physical lens hides extension modes instead of breaking normal capture.
+     */
+    private fun supportedExtensions(key: String): Set<Int> =
+        if (key.contains('#')) emptySet() else extensionCache[key].orEmpty()
 
     private fun selectorForId(cameraId: String): CameraSelector =
         CameraSelector.Builder().addCameraFilter { list -> list.filter { idOf(it) == cameraId } }.build()
@@ -373,67 +392,134 @@ class CameraController(
                 return bind()
             }
         }
-        val sameFacing = infos.filter { isFront(it) == st.isFront }.map { idOf(it) }
-        val otherFacing = infos.filter { isFront(it) != st.isFront }.map { idOf(it) }
-        // null = the platform default (logical multi-camera on most phones).
-        val candidates: List<String?> = buildList {
-            val requestedKey = selectedCameraId
-            if (requestedKey != null) add(requestedKey) else add(null)
-            // If a physical lens cannot be bound, fall back to its logical parent camera first.
-            if (requestedPhysicalCameraId != null) requestedCameraId?.let { add(it) }
-            addAll(sameFacing)
-            // Do not silently switch to the other facing while a recording is running.
-            if (recording == null) addAll(otherFacing)
-        }.distinct()
+        val requested = requestedLens
+        val requestedDescriptor = requested?.let { sel -> inventory.lenses.firstOrNull { it.selection == sel } }
+        val facing = requestedDescriptor?.isFront ?: when (requested) {
+            is LensSelection.Default -> requested.front
+            else -> st.isFront
+        }
+        val requestedKey = requested?.key ?: if (requested is LensSelection.Default) "default-${requested.front}" else "default-$facing"
+        lastRequestedLensKey = requestedKey
+        // Never filter physical ids through availableCameraInfos: candidates come from the
+        // discovered inventory and physical selections are resolved by bindTo().
+        val candidates = LensBinding.candidates(requested, inventory, facing, allowOtherFacing = recording == null)
 
         var lastError: Throwable? = null
-        for ((index, id) in candidates.withIndex()) {
+        val failures = mutableListOf<String>()
+        for (selection in candidates) {
             // Full config, then without frame analysis (an extra YUV stream is the most common
             // reason a combination is rejected, e.g. Pro + RAW + peaking), then safe mode.
             for ((safeMode, allowAnalysis) in listOf(false to true, false to false, true to false)) {
                 try {
-                    val boundId = bindTo(p, id, st, safeMode, allowAnalysis)
-                    if (index > 0) {
-                        emit(CameraEvent.CameraFallback(requestedCameraId, boundId))
+                    val result = bindTo(p, selection, st, safeMode, allowAnalysis)
+                    if (selection != requested || LensBinding.isMismatch(requested, result.lens)) {
+                        val boundKey = result.lens?.key ?: result.logicalCameraId
+                        val reason = failures.lastOrNull() ?: lastError?.message
+                        lastSwitchFailure = reason
+                        // The fallback becomes the effective selection so the UI, persistence and
+                        // the next rebind all reflect the lens that is really bound.
+                        requestedLens = selection
+                        _state.update {
+                            it.copy(
+                                diagnostics = it.diagnostics.copy(
+                                    requestedLensKey = requestedKey,
+                                    lastSwitchFailure = reason,
+                                ),
+                            )
+                        }
+                        updateDiagnostics(_state.value.diagnostics)
+                        if (requested is LensSelection.Physical) {
+                            emit(CameraEvent.LensFallback(requestedKey, boundKey, reason))
+                        } else {
+                            emit(CameraEvent.CameraFallback(requested?.key, boundKey))
+                        }
                     }
                     return true
                 } catch (e: Exception) {
                     lastError = e
-                    Log.w(TAG, "Bind failed for camera=${id ?: "default"} safe=$safeMode analysis=$allowAnalysis", e)
+                    if (selection == requested) {
+                        failures += "${selection?.key ?: "default"} failed: ${e.message ?: e.javaClass.simpleName}"
+                    }
+                    Log.w(TAG, "Bind failed for camera=${selection?.key ?: "default"} safe=$safeMode analysis=$allowAnalysis", e)
                 }
             }
         }
-        _state.update { it.copy(ready = false) }
+        val failure = failures.lastOrNull() ?: lastError?.message
+        lastSwitchFailure = failure
+        _state.update {
+            it.copy(
+                ready = false,
+                diagnostics = it.diagnostics.copy(requestedLensKey = requestedKey, lastSwitchFailure = failure),
+            )
+        }
+        updateDiagnostics(_state.value.diagnostics)
         emit(CameraEvent.Error(context.getString(R.string.error_camera_open_failed), lastError))
         return false
     }
 
     /**
-     * Binds one camera. In [safeMode] optional features (analysis, Ultra HDR,
+     * Binds one lens selection. In [safeMode] optional features (analysis, Ultra HDR,
      * RAW, ZSL, extensions, HDR video) are dropped to maximise compatibility.
-     *
-     * @return the Camera2 id that was bound.
      */
-    private fun bindTo(p: ProcessCameraProvider, selectionKey: String?, st: CameraState, safeMode: Boolean, allowAnalysis: Boolean): String {
-        val (cameraId, physicalId) = parseSelectionKey(selectionKey)
-        val parentInfo = if (cameraId == null) null else p.availableCameraInfos.firstOrNull { idOf(it) == cameraId }
-        val facingFront = if (cameraId == null) st.isFront else (parentInfo?.let(::isFront) ?: st.isFront)
-        val baseSelector = if (cameraId == null) {
-            CameraSelector.Builder()
-                .requireLensFacing(if (facingFront) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK)
-                .apply { if (physicalId != null) setPhysicalCameraId(physicalId) }
-                .build()
-        } else {
-            CameraSelector.Builder()
-                .addCameraFilter { list -> list.filter { idOf(it) == cameraId } }
-                .apply { if (physicalId != null) setPhysicalCameraId(physicalId) }
-                .build()
+    private fun bindTo(
+        p: ProcessCameraProvider,
+        selection: LensSelection?,
+        st: CameraState,
+        safeMode: Boolean,
+        allowAnalysis: Boolean,
+    ): BindResult {
+        val physicalId: String?
+        val facingFront: Boolean
+        val baseSelector: CameraSelector
+        val selectorType: String
+        val extensionKey: String
+        var parentInfo: CameraInfo? = null
+        when (selection) {
+            null, is LensSelection.Default -> {
+                facingFront = (selection as? LensSelection.Default)?.front ?: st.isFront
+                physicalId = null
+                baseSelector = CameraSelector.Builder()
+                    .requireLensFacing(if (facingFront) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK)
+                    .build()
+                selectorType = "default-facing"
+                extensionKey = if (facingFront) DEFAULT_FRONT_KEY else DEFAULT_BACK_KEY
+            }
+            is LensSelection.Standalone -> {
+                val cameraId = selection.cameraId
+                val info = p.availableCameraInfos.firstOrNull { idOf(it) == cameraId }
+                    ?: throw IllegalStateException("Camera $cameraId not exposed by CameraX")
+                parentInfo = info
+                physicalId = null
+                facingFront = isFront(info)
+                baseSelector = CameraSelector.Builder()
+                    .addCameraFilter { list -> list.filter { idOf(it) == cameraId } }
+                    .build()
+                selectorType = "camera-id-filter"
+                extensionKey = cameraId
+            }
+            is LensSelection.Physical -> {
+                val logicalId = selection.logicalCameraId
+                val info = p.availableCameraInfos.firstOrNull { idOf(it) == logicalId }
+                    ?: throw IllegalStateException("Logical camera $logicalId not exposed by CameraX")
+                parentInfo = info
+                physicalId = selection.physicalCameraId
+                facingFront = isFront(info)
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                    throw IllegalStateException("Physical camera binding requires API 28+")
+                }
+                baseSelector = CameraSelector.Builder()
+                    .addCameraFilter { list -> list.filter { idOf(it) == logicalId } }
+                    .setPhysicalCameraId(selection.physicalCameraId)
+                    .build()
+                selectorType = "camera-id-filter+physical-id"
+                extensionKey = selection.key ?: logicalId
+            }
         }
-        val baseInfo = baseSelector.filter(p.availableCameraInfos).firstOrNull()
-            ?: throw IllegalStateException("No camera matches ${selectionKey ?: "default facing"}")
+        // For a physical lens baseInfo must be the owning logical CameraInfo.
+        val baseInfo = parentInfo ?: baseSelector.filter(p.availableCameraInfos).firstOrNull()
+            ?: throw IllegalStateException("No camera matches ${selection?.key ?: "default facing"}")
 
         val ext = extensions
-        val extensionKey = cameraId ?: if (facingFront) DEFAULT_FRONT_KEY else DEFAULT_BACK_KEY
         val supportedExtensions = supportedExtensions(extensionKey)
 
         // Extension modes that disappeared on this camera fall back to PHOTO.
@@ -463,9 +549,14 @@ class CameraController(
         val bound = p.bindToLifecycle(lifecycleOwner, selector, group)
         boundExtensionKey = extensionKey
 
-        val boundId = publishBound(bound, baseInfo, mode, facingFront, supportedExtensions, manualAllowed = extensionMode == null)
-        if (BuildConfig.DEBUG) Log.d(TAG, "Bound camera=$boundId mode=$mode ext=$extensionMode safe=$safeMode uses=${useCases.size}")
-        return boundId
+        val logicalId = idOf(baseInfo)
+        val lens = LensBinding.resolveDescriptor(inventory, selection, logicalId, physicalId)
+        val result = BindResult(logicalId, physicalId, lens?.key, selectorType, lens)
+        publishBound(bound, baseInfo, mode, facingFront, supportedExtensions, manualAllowed = extensionMode == null, result = result)
+        if (BuildConfig.DEBUG) {
+            Log.d(TAG, "Bound camera=$logicalId lens=${result.lensKey} physical=$physicalId selector=$selectorType mode=$mode ext=$extensionMode safe=$safeMode uses=${useCases.size}")
+        }
+        return result
     }
 
     /** Records a successful bind in [state] and applies flash/manual settings to it. */
@@ -476,9 +567,13 @@ class CameraController(
         facingFront: Boolean,
         supportedExtensions: Set<Int>,
         manualAllowed: Boolean,
+        result: BindResult,
     ): String {
         camera = bound
         val boundId = idOf(info)
+        boundLens = result.lens
+        boundSelectorType = result.selectorType
+        activePhysicalId = null
         observeCamera(bound.cameraInfo)
         val exposure = bound.cameraInfo.exposureState
         val torchMax = runCatching {
@@ -486,12 +581,39 @@ class CameraController(
         }.getOrDefault(0)
         // Until the user picks a level, show (and keep) the device's default torch strength.
         val deviceTorch = runCatching { bound.cameraInfo.torchStrengthLevel.value }.getOrNull() ?: torchMax
+        val zoomState = runCatching { bound.cameraInfo.zoomState.value }.getOrNull()
+        val lockedPhysicalId = result.physicalCameraId
+            ?: result.lens?.takeIf { it.isPhysicalLens }?.standaloneCameraId
+        val activeMode = computeActiveLensMode(lockedPhysicalId, null, zoomState?.zoomRatio ?: _state.value.zoomRatio)
+        val diagnostics = LensDiagnostics(
+            apiLevel = inventory.apiLevel,
+            cameraManagerIds = inventory.cameraManagerIds,
+            cameraXIds = inventory.cameraXIds,
+            logicalCameras = inventory.logicalCameras,
+            lenses = inventory.lenses,
+            hiddenCameraIds = inventory.hiddenCameraIds,
+            hiddenProbe = inventory.hiddenProbe,
+            requestedLensKey = lastRequestedLensKey ?: result.lensKey,
+            boundLensKey = result.lensKey ?: result.logicalCameraId,
+            boundLogicalCameraId = result.logicalCameraId,
+            boundPhysicalCameraId = result.physicalCameraId,
+            selectorType = result.selectorType,
+            activePhysicalCameraId = null,
+            activeLensMode = activeMode,
+            lastSwitchFailure = lastSwitchFailure,
+        )
         _state.update {
             it.copy(
                 ready = true,
                 mode = mode,
                 availableModes = modesFor(supportedExtensions),
                 currentCameraId = boundId,
+                currentLogicalCameraId = result.logicalCameraId,
+                currentPhysicalCameraId = result.physicalCameraId,
+                currentLensKey = result.lensKey ?: result.logicalCameraId,
+                activePhysicalCameraId = null,
+                activeLensMode = activeMode,
+                diagnostics = diagnostics,
                 isFront = facingFront,
                 hasFlashUnit = bound.cameraInfo.hasFlashUnit(),
                 hdrAvailable = ExtensionIds.HDR in supportedExtensions && mode == CaptureMode.PHOTO,
@@ -499,7 +621,7 @@ class CameraController(
                 evMin = if (exposure.isExposureCompensationSupported) exposure.exposureCompensationRange.lower else 0,
                 evMax = if (exposure.isExposureCompensationSupported) exposure.exposureCompensationRange.upper else 0,
                 evStep = exposure.exposureCompensationStep.toFloat(),
-                manualCapabilities = if (manualAllowed) manualCapabilities(info) else ManualCapabilities.NONE,
+                manualCapabilities = if (manualAllowed) manualCapabilitiesFor(info, result.physicalCameraId) else ManualCapabilities.NONE,
                 focusLocked = false,
                 torchStrengthMax = torchMax,
                 torchStrength = (settings.torchLevel ?: deviceTorch).coerceIn(0, torchMax),
@@ -510,10 +632,18 @@ class CameraController(
                 ultraHdrActive = imageCapture?.outputFormat == ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR,
             )
         }
+        updateDiagnostics(diagnostics)
         applyFlash()
         applyManual()
         coach.setMirrored(facingFront)
-        runCatching { bound.cameraInfo.zoomState.value }.getOrNull()?.let {
+        coach.setLensInfo(
+            focalMm = result.lens?.equivalentFocalMm,
+            lensKey = result.lensKey,
+            lenses = inventory.lenses
+                .filter { it.selectable && !it.isFront }
+                .map { PortraitLens(key = it.key, equivalentFocalMm = it.equivalentFocalMm, opticalZoom = it.opticalZoom, isFront = it.isFront) },
+        )
+        zoomState?.let {
             coach.setZoom(it.zoomRatio, it.maxZoomRatio, it.minZoomRatio)
         }
         coach.setEnabled(settings.coachEnabled)
@@ -555,7 +685,15 @@ class CameraController(
         // Zoom, focus and torch act on the main (full-frame) camera.
         val main = concurrent.cameras.first()
         boundExtensionKey = idOf(mainInfo)
-        val boundId = publishBound(main, mainInfo, CaptureMode.DUAL, st.dualFrontMain, supportedExtensions(idOf(mainInfo)), manualAllowed = false)
+        val dualInfoId = idOf(mainInfo)
+        val dualResult = BindResult(
+            logicalCameraId = dualInfoId,
+            physicalCameraId = null,
+            lensKey = dualInfoId,
+            selectorType = "concurrent-default",
+            lens = inventory.lenses.firstOrNull { it.standaloneCameraId == dualInfoId && it.physicalCameraId == null },
+        )
+        val boundId = publishBound(main, mainInfo, CaptureMode.DUAL, st.dualFrontMain, supportedExtensions(dualInfoId), manualAllowed = false, result = dualResult)
         concurrent.cameras.getOrNull(1)?.let { observeInsetCamera(it.cameraInfo) }
         if (BuildConfig.DEBUG) {
             Log.d(TAG, "Bound dual main=$boundId inset=${idOf(insetInfo)} corner=${st.pipCorner} rotation=$displayRotation")
@@ -586,7 +724,7 @@ class CameraController(
 
         val previewBuilder = Preview.Builder()
             .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(aspectStrategy).build())
-        if (physicalId != null) {
+        if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             Camera2Interop.Extender(previewBuilder).setPhysicalCameraId(physicalId)
         }
         if (extensionMode == null) {
@@ -671,7 +809,7 @@ class CameraController(
                     .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                     .build()
             )
-        if (physicalId != null) {
+        if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             Camera2Interop.Extender(builder).setPhysicalCameraId(physicalId)
         }
         return builder
@@ -696,7 +834,7 @@ class CameraController(
             .setResolutionSelector(
                 ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY).build(),
             )
-        if (physicalId != null) Camera2Interop.Extender(builder).setPhysicalCameraId(physicalId)
+        if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) Camera2Interop.Extender(builder).setPhysicalCameraId(physicalId)
         return builder.build().also {
             if (physicalId != null) it.setPhysicalCameraId(physicalId)
             imageCapture = it
@@ -743,7 +881,7 @@ class CameraController(
             // In DUAL the composited output is not a front-camera stream, so mirroring is left off.
             .setMirrorMode(if (config.mirror && !config.dual) MirrorMode.MIRROR_MODE_ON_FRONT_ONLY else MirrorMode.MIRROR_MODE_OFF)
             .setTargetRotation(targetRotation)
-        if (physicalId != null) {
+        if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             Camera2Interop.Extender(builder).setPhysicalCameraId(physicalId)
         }
         return builder
@@ -778,7 +916,7 @@ class CameraController(
                     .setResolutionStrategy(ResolutionStrategy(target, ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
                     .build()
             )
-        if (physicalId != null) Camera2Interop.Extender(builder).setPhysicalCameraId(physicalId)
+        if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) Camera2Interop.Extender(builder).setPhysicalCameraId(physicalId)
         return builder
             .build()
             .also { a ->
@@ -832,7 +970,7 @@ class CameraController(
                     .setResolutionStrategy(ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
                     .build()
             )
-        if (physicalId != null) Camera2Interop.Extender(builder).setPhysicalCameraId(physicalId)
+        if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) Camera2Interop.Extender(builder).setPhysicalCameraId(physicalId)
         return builder
             .build()
             .also { a ->
@@ -869,6 +1007,29 @@ class CameraController(
 
     private val liveExposureCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            // Some devices report which physical lens the system actually activated; others do not.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val active = runCatching { result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) }.getOrNull()
+                if (!active.isNullOrBlank() && active != activePhysicalId) {
+                    val snapshot = _state.value
+                    val known = snapshot.currentLogicalCameraId?.let { logical ->
+                        inventory.logicalCameras.any { it.cameraId == logical && (active == logical || active in it.physicalCameraIds) }
+                    } ?: false
+                    if (known) {
+                        activePhysicalId = active
+                        val mode = activeModeFor(snapshot, snapshot.zoomRatio)
+                        val diag = snapshot.diagnostics.copy(activePhysicalCameraId = active, activeLensMode = mode)
+                        _state.update {
+                            it.copy(
+                                activePhysicalCameraId = active,
+                                activeLensMode = activeModeFor(it, it.zoomRatio),
+                                diagnostics = it.diagnostics.copy(activePhysicalCameraId = active, activeLensMode = mode),
+                            )
+                        }
+                        updateDiagnostics(diag)
+                    }
+                }
+            }
             val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
             val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
             val focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: 0f
@@ -903,7 +1064,14 @@ class CameraController(
             cameraStateObserver?.let { old.cameraState.removeObserver(it) }
         }
         val zoom = Observer<ZoomState> { z ->
-            _state.update { it.copy(zoomRatio = z.zoomRatio, minZoom = z.minZoomRatio, maxZoom = z.maxZoomRatio) }
+            _state.update {
+                it.copy(
+                    zoomRatio = z.zoomRatio,
+                    minZoom = z.minZoomRatio,
+                    maxZoom = z.maxZoomRatio,
+                    activeLensMode = activeModeFor(it, z.zoomRatio),
+                )
+            }
             coach.setZoom(z.zoomRatio, z.maxZoomRatio, z.minZoomRatio)
         }
         val cameraState = Observer<XCameraState> { s ->
@@ -975,45 +1143,42 @@ class CameraController(
     fun switchFacing() {
         val st = _state.value
         val targetFront = !st.isFront
-        if (st.recording != RecordingStatus.IDLE && !canRecordWithFacing(targetFront, st.mode)) {
-            emit(CameraEvent.Error(context.getString(R.string.error_recording_lens_unsupported)))
+        if (st.recording != RecordingStatus.IDLE && !canSwitchDuringRecording(targetFront = targetFront, mode = st.mode)) {
+            emit(CameraEvent.Error(context.getString(recordingSwitchError(st.mode))))
             return
         }
-        val previousId = requestedCameraId
-        val previousPhysical = requestedPhysicalCameraId
+        val previousLens = requestedLens
         val previousFront = st.isFront
-        requestedCameraId = null
-        requestedPhysicalCameraId = null
+        requestedLens = null
+        lastSwitchFailure = null
         _state.update { it.copy(isFront = targetFront, flash = if (it.flash == FlashOption.TORCH) FlashOption.OFF else it.flash) }
         if (!rebind()) {
-            requestedCameraId = previousId
-            requestedPhysicalCameraId = previousPhysical
+            requestedLens = previousLens
             _state.update { it.copy(isFront = previousFront) }
             rebind()
         }
     }
 
-    /** Binds a specific logical/physical lens chosen in the lens picker. */
+    /** Binds a specific real lens chosen in the lens picker. */
     fun selectCamera(selectionId: String) {
         val st = _state.value
-        val lens = st.lenses.firstOrNull { it.selectionId == selectionId } ?: return
-        if (selectedCameraId == selectionId) return
-        val info = provider?.availableCameraInfos?.firstOrNull { idOf(it) == lens.cameraId }
-        if (st.recording != RecordingStatus.IDLE &&
-            (st.mode != CaptureMode.VIDEO || info == null || !canRecordWith(info))
-        ) {
-            emit(CameraEvent.Error(context.getString(R.string.error_recording_lens_unsupported)))
+        val lens = st.lenses.firstOrNull { it.key == selectionId || it.selectionId == selectionId } ?: return
+        if (!lens.selectable) {
+            emit(CameraEvent.Error(context.getString(R.string.error_lens_unavailable, lens.unavailableReason ?: "")))
             return
         }
-        val previousId = requestedCameraId
-        val previousPhysical = requestedPhysicalCameraId
+        if (requestedLens == lens.selection) return
+        if (st.recording != RecordingStatus.IDLE && !canSwitchDuringRecording(targetLens = lens, mode = st.mode)) {
+            emit(CameraEvent.Error(context.getString(recordingSwitchError(st.mode, targetLens = lens))))
+            return
+        }
+        val previousLens = requestedLens
         val previousFront = st.isFront
-        requestedCameraId = lens.cameraId
-        requestedPhysicalCameraId = lens.physicalCameraId
+        requestedLens = lens.selection
+        lastSwitchFailure = null
         _state.update { it.copy(isFront = lens.isFront) }
         if (!rebind()) {
-            requestedCameraId = previousId
-            requestedPhysicalCameraId = previousPhysical
+            requestedLens = previousLens
             _state.update { it.copy(isFront = previousFront) }
             rebind()
         }
@@ -1022,28 +1187,60 @@ class CameraController(
     /** Returns to the platform default camera for the given facing. */
     fun selectCameraDefault(front: Boolean) {
         val st = _state.value
-        if (requestedCameraId == null && st.isFront == front) return
-        if (st.recording != RecordingStatus.IDLE && !canRecordWithFacing(front, st.mode)) {
-            emit(CameraEvent.Error(context.getString(R.string.error_recording_lens_unsupported)))
+        if (requestedLens == null && st.isFront == front) return
+        if (st.recording != RecordingStatus.IDLE && !canSwitchDuringRecording(targetFront = front, mode = st.mode)) {
+            emit(CameraEvent.Error(context.getString(recordingSwitchError(st.mode))))
             return
         }
-        val previousId = requestedCameraId
-        val previousPhysical = requestedPhysicalCameraId
+        val previousLens = requestedLens
         val previousFront = st.isFront
-        requestedCameraId = null
-        requestedPhysicalCameraId = null
+        requestedLens = null
+        lastSwitchFailure = null
         _state.update { it.copy(isFront = front) }
         if (!rebind()) {
-            requestedCameraId = previousId
-            requestedPhysicalCameraId = previousPhysical
+            requestedLens = previousLens
             _state.update { it.copy(isFront = previousFront) }
             rebind()
         }
     }
 
+    /**
+     * Recording keeps a persistent VideoCapture bound to its original camera streams.
+     * Logical/standalone camera switches can rebind that capture, but a physical
+     * sub-lens selection is fixed into the capture's session options and cannot change
+     * mid-recording; reject it with a clear message instead of recording the old lens.
+     */
+    private fun canSwitchDuringRecording(
+        targetLens: LensDescriptor? = null,
+        targetFront: Boolean? = null,
+        mode: CaptureMode,
+    ): Boolean {
+        if (mode != CaptureMode.VIDEO) return false
+        if (boundLens?.physicalCameraId != null || videoConfig?.physicalId != null) return false
+        if (targetLens != null) {
+            if (targetLens.physicalCameraId != null) return false
+            return canRecordWithLens(targetLens)
+        }
+        return canRecordWithFacing(targetFront ?: return false, mode)
+    }
+
+    private fun recordingSwitchError(mode: CaptureMode, targetLens: LensDescriptor? = null): Int = when {
+        mode != CaptureMode.VIDEO -> R.string.error_recording_lens_unsupported
+        targetLens?.physicalCameraId != null || boundLens?.physicalCameraId != null || videoConfig?.physicalId != null ->
+            R.string.error_recording_physical_lens
+        else -> R.string.error_recording_lens_unsupported
+    }
+
     private fun canRecordWithFacing(front: Boolean, mode: CaptureMode): Boolean {
         if (mode != CaptureMode.VIDEO) return false
         val info = provider?.availableCameraInfos?.firstOrNull { isFront(it) == front } ?: return false
+        return canRecordWith(info)
+    }
+
+    private fun canRecordWithLens(lens: LensDescriptor): Boolean {
+        if (lens.physicalCameraId != null) return false
+        val id = lens.standaloneCameraId ?: lens.logicalCameraId
+        val info = provider?.availableCameraInfos?.firstOrNull { idOf(it) == id } ?: return false
         return canRecordWith(info)
     }
 
@@ -1067,21 +1264,7 @@ class CameraController(
     }
 
     /** Explicitly selected lens key ("logical" or "logical#physical"), or null for the default. */
-    val selectedCameraId: String? get() = when {
-        requestedCameraId == null -> null
-        requestedPhysicalCameraId != null -> "${requestedCameraId}#${requestedPhysicalCameraId}"
-        else -> requestedCameraId
-    }
-
-    private fun parseSelectionKey(key: String?): Pair<String?, String?> {
-        if (key == null) return null to null
-        val sep = key.indexOf('#')
-        return if (sep > 0) key.substring(0, sep) to key.substring(sep + 1) else key to null
-    }
-
-    private fun physicalInfoOf(parent: CameraInfo, physicalId: String): CameraInfo? = runCatching {
-        parent.physicalCameraInfos.firstOrNull { info -> Camera2CameraInfo.from(info).cameraId == physicalId }
-    }.getOrNull()
+    val selectedCameraId: String? get() = requestedLens?.key
 
     fun setAspect(aspect: AspectOption) {
         if (_state.value.aspect == aspect) return
@@ -1470,141 +1653,77 @@ class CameraController(
 
     private fun isFront(info: CameraInfo): Boolean = info.lensFacing == CameraSelector.LENS_FACING_FRONT
 
-    /**
-     * Describes every bindable lens: top-level cameras plus the physical sub-cameras
-     * behind a logical multi-camera. Physical entries carry their parent logical id
-     * and are selected through CameraSelector/UseCase physicalCameraId.
-     */
-    private fun describeLenses(infos: List<CameraInfo>): List<LensDescriptor> {
-        val result = mutableListOf<LensDescriptor>()
-        val seen = mutableSetOf<String>()
-        val manager = runCatching { context.getSystemService(CameraManager::class.java) }.getOrNull()
-        infos.forEach { info ->
-            val parentId = runCatching { Camera2CameraInfo.from(info).cameraId }.getOrNull() ?: return@forEach
-            val front = isFront(info)
-            val hasFlash = info.hasFlashUnit()
-            describeLens(info, parentId, null, front, info.isLogicalMultiCameraSupported, hasFlash, requireFocal = false)
-                ?.let { lens ->
-                    if (seen.add(lens.selectionId)) result += lens
-                }
-            val physicalInfos = runCatching { info.physicalCameraInfos }.getOrDefault(emptySet())
-                .mapNotNull { physical ->
-                    runCatching { Camera2CameraInfo.from(physical).cameraId to physical }.getOrNull()
-                }
-                .toMap()
-            // CameraX may report an empty physicalCameraInfos on some OEMs; query Camera2 directly.
-            val managerPhysicalIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && manager != null) {
-                runCatching { manager.getCameraCharacteristics(parentId).physicalCameraIds }.getOrDefault(emptySet())
-            } else emptySet()
-            val physicalIds = linkedSetOf<String>().apply {
-                addAll(physicalInfos.keys)
-                addAll(managerPhysicalIds)
-            }
-            physicalIds.forEach { physicalId ->
-                if (physicalId == parentId) return@forEach
-                val key = "$parentId#$physicalId"
-                if (key in seen) return@forEach
-                val lens = physicalInfos[physicalId]?.let { physicalInfo ->
-                    describeLens(
-                        info = physicalInfo,
-                        parentId = parentId,
-                        physicalId = physicalId,
-                        front = front,
-                        logical = false,
-                        hasFlash = hasFlash,
-                        requireFocal = false,
-                    )
-                } ?: runCatching { manager?.getCameraCharacteristics(physicalId) }.getOrNull()?.let { chars ->
-                    describeLensFromCharacteristics(chars, parentId, physicalId, front, hasFlash)
-                } ?: LensDescriptor(
-                    // Physical id is reported by Camera2 even if its characteristics are not
-                    // queryable separately; keep it selectable with a neutral label.
-                    cameraId = parentId,
-                    isFront = front,
-                    equivalentFocalMm = null,
-                    category = LensMath.category(null),
-                    isLogicalMultiCamera = false,
-                    hasFlash = hasFlash,
-                    physicalCameraId = physicalId,
-                )
-                if (seen.add(lens.selectionId)) result += lens
-            }
-        }
-        if (BuildConfig.DEBUG) {
-            Log.d(TAG, "Lenses: " + result.joinToString { "${it.selectionId}:${it.equivalentFocalMm}mm" })
-        }
-        return result.sortedWith(
-            compareBy(
-                { it.isFront },
-                { it.equivalentFocalMm ?: Int.MAX_VALUE },
-                { it.physicalCameraId != null },
-                { it.selectionId },
-            ),
-        )
+    /** Active mode using the bound physical id, or the standalone physical lens key when bound directly. */
+    private fun activeModeFor(state: CameraState, zoomRatio: Float = state.zoomRatio): ActiveLensMode {
+        val locked = state.currentPhysicalCameraId
+            ?: state.lenses.firstOrNull { it.key == state.currentLensKey }?.takeIf { it.isPhysicalLens }?.standaloneCameraId
+        return computeActiveLensMode(locked, state.activePhysicalCameraId, zoomRatio)
     }
 
-    private fun describeLensFromCharacteristics(
-        chars: CameraCharacteristics,
-        parentId: String,
-        physicalId: String,
-        front: Boolean,
-        hasFlash: Boolean,
-    ): LensDescriptor? = runCatching {
-        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
-        val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-        val eq = if (focal != null && sensor != null) LensMath.equivalentFocalLength(focal, sensor.width, sensor.height) else null
-        LensDescriptor(
-            cameraId = parentId,
-            isFront = front,
-            equivalentFocalMm = eq,
-            category = LensMath.category(eq),
-            isLogicalMultiCamera = false,
-            hasFlash = hasFlash,
-            physicalCameraId = physicalId,
-        )
-    }.onFailure { Log.w(TAG, "Could not describe physical camera $physicalId", it) }.getOrNull()
+    private fun updateDiagnostics(diagnostics: LensDiagnostics) {
+        val device = "${Build.MANUFACTURER} ${Build.MODEL} · Android API ${Build.VERSION.SDK_INT}"
+        val report = diagnostics.format(device)
+        CameraDiagnosticsStore.update(report)
+        if (BuildConfig.DEBUG) Log.d("LensDiagnostics", report)
+    }
 
-    private fun describeLens(
-        info: CameraInfo,
-        parentId: String,
-        physicalId: String?,
-        front: Boolean,
-        logical: Boolean,
-        hasFlash: Boolean,
-        requireFocal: Boolean,
-    ): LensDescriptor? = runCatching {
-        val c2 = Camera2CameraInfo.from(info)
-        val focal = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
-        val sensor = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-        val eq = if (focal != null && sensor != null) LensMath.equivalentFocalLength(focal, sensor.width, sensor.height) else null
-        if (requireFocal && eq == null) return null
-        LensDescriptor(
-            cameraId = parentId,
-            isFront = front,
-            equivalentFocalMm = eq,
-            category = LensMath.category(eq),
-            isLogicalMultiCamera = logical,
-            hasFlash = hasFlash,
-            physicalCameraId = physicalId,
-        )
-    }.onFailure { Log.w(TAG, "Could not describe camera", it) }.getOrNull()
+    private fun manualCapabilitiesFor(baseInfo: CameraInfo, physicalId: String?): ManualCapabilities {
+        if (physicalId == null) return manualCapabilities(baseInfo)
+        // Prefer the selected physical lens's own characteristics; never copy the logical
+        // camera's full capabilities onto every physical lens.
+        val physicalInfo = runCatching {
+            baseInfo.physicalCameraInfos.firstOrNull { Camera2CameraInfo.from(it).cameraId == physicalId }
+        }.getOrNull()
+        if (physicalInfo != null) {
+            val caps = manualCapabilities(physicalInfo)
+            if (caps != ManualCapabilities.NONE) return caps
+        }
+        val manager = runCatching { context.getSystemService(CameraManager::class.java) }.getOrNull()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && manager != null) {
+            runCatching { manager.getCameraCharacteristics(physicalId) }.getOrNull()?.let {
+                return manualCapabilitiesFromCharacteristics(it)
+            }
+        }
+        return ManualCapabilities.NONE
+    }
 
     private fun manualCapabilities(info: CameraInfo): ManualCapabilities = runCatching {
         val c2 = Camera2CameraInfo.from(info)
-        val caps = c2.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
-        val iso = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-        val exposure = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-        val awb = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0)
-        val minFocus = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        buildManualCapabilities(
+            caps = c2.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0),
+            iso = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
+            exposure = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
+            awb = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0),
+            minFocus = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
+        )
+    }.getOrDefault(ManualCapabilities.NONE)
+
+    private fun manualCapabilitiesFromCharacteristics(chars: CameraCharacteristics): ManualCapabilities = runCatching {
+        buildManualCapabilities(
+            caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0),
+            iso = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
+            exposure = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
+            awb = chars.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES) ?: IntArray(0),
+            minFocus = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f,
+        )
+    }.getOrDefault(ManualCapabilities.NONE)
+
+    private fun buildManualCapabilities(
+        caps: IntArray,
+        iso: android.util.Range<Int>?,
+        exposure: android.util.Range<Long>?,
+        awb: IntArray,
+        minFocus: Float,
+    ): ManualCapabilities {
         val manualSensor = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps
-        ManualCapabilities(
+        return ManualCapabilities(
             manualSensor = manualSensor,
             isoRange = iso?.let { it.lower..it.upper }?.takeIf { manualSensor },
             exposureRangeNs = exposure?.let { it.lower..minOf(it.upper, MAX_EXPOSURE_NS) }?.takeIf { manualSensor },
-            minFocusDiopters = if (CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps) minFocus else 0f,
+            minFocusDiopters = if (manualSensor) minFocus else 0f,
             awbModes = awb.filter { it != CameraMetadata.CONTROL_AWB_MODE_OFF }.toList(),
         )
-    }.getOrDefault(ManualCapabilities.NONE)
+    }
 
     companion object {
         private const val TAG = "CameraController"

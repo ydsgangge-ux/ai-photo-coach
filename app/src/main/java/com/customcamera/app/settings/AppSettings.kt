@@ -79,8 +79,8 @@ class AppSettings(private val prefs: SharedPreferences) {
     val showLevel: Boolean get() = prefs.getBoolean(Keys.LEVEL, true)
     val showHistogram: Boolean get() = prefs.getBoolean(Keys.HISTOGRAM, false)
 
-    /** Highlight in-focus edges while focusing manually in Pro mode. */
-    val focusPeaking: Boolean get() = prefs.getBoolean(Keys.FOCUS_PEAKING, true)
+    /** Optional manual-focus aid: highlight sharp edges in Pro mode. Off by default. */
+    val focusPeaking: Boolean get() = prefs.getBoolean(Keys.FOCUS_PEAKING, false)
 
     /** Live on-device photography coach (ML Kit + framing rules). */
     var coachEnabled: Boolean

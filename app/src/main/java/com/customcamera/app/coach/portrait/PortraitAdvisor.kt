@@ -30,6 +30,15 @@ enum class LensRole {
     ULTRA_WIDE, MAIN, TELE_2X, TELE_3X, TELE_5X,
 }
 
+/** A real, selectable rear lens passed to the advisor from the discovered inventory. */
+data class PortraitLens(
+    val key: String,
+    val equivalentFocalMm: Int? = null,
+    /** Optical zoom relative to the main camera, when reliably known. */
+    val opticalZoom: Float? = null,
+    val isFront: Boolean = false,
+)
+
 enum class PortraitWarning { WIDE_CLOSEUP, ULTRA_WIDE_EDGE, STEP_BACK }
 
 data class PortraitInput(
@@ -41,6 +50,11 @@ data class PortraitInput(
     val maxZoom: Float,
     val background: BackgroundKind,
     val light: LightDirection,
+    /** Real selectable lenses on the device; empty keeps the legacy zoom-range heuristic. */
+    val availableLenses: List<PortraitLens> = emptyList(),
+    val currentLensKey: String? = null,
+    /** Equivalent focal length of the currently bound lens (before digital zoom). */
+    val currentFocalMm: Float? = null,
 )
 
 data class PortraitDecision(
@@ -55,6 +69,8 @@ data class PortraitDecision(
     val light: LightDirection,
     val fill: FillNeed,
     val warning: PortraitWarning?,
+    /** Real lens key to switch to, or null when the recommendation is zoom-only. */
+    val recommendedLensKey: String? = null,
 )
 
 /** Text ready for the coach overlay. */
@@ -65,6 +81,8 @@ data class PortraitCard(
     val action: String?,
     val recommendedZoom: Float,
     val needsSwitch: Boolean,
+    /** Real lens key to switch to, or null when the recommendation is zoom-only. */
+    val recommendedLensKey: String? = null,
 )
 
 /**
@@ -134,10 +152,18 @@ object PortraitAdvisor {
     }
 
     fun advise(input: PortraitInput): PortraitDecision {
-        val ultraZoom = input.minZoom.takeIf { it < 0.95f }
-        val has2 = input.maxZoom >= 1.9f
-        val has3 = input.maxZoom >= 2.9f
-        val has5 = input.maxZoom >= 4.9f
+        val real = input.availableLenses.filter { !it.isFront && roleOf(it) != null }
+        val useReal = real.isNotEmpty()
+        val realUltra = pickLens(real, LensRole.ULTRA_WIDE)
+        val realMain = pickLens(real, LensRole.MAIN)
+        val real2 = pickLens(real, LensRole.TELE_2X)
+        val real3 = pickLens(real, LensRole.TELE_3X)
+        val real5 = pickLens(real, LensRole.TELE_5X)
+
+        val ultraZoom = if (useReal) realUltra?.let { it.opticalZoom ?: 0.5f } else input.minZoom.takeIf { it < 0.95f }
+        val has2 = if (useReal) real2 != null else input.maxZoom >= 1.9f
+        val has3 = if (useReal) real3 != null else input.maxZoom >= 2.9f
+        val has5 = if (useReal) real5 != null else input.maxZoom >= 4.9f
         val dark = input.light == LightDirection.DARK || input.background == BackgroundKind.DARK
 
         var role = LensRole.MAIN
@@ -199,9 +225,35 @@ object PortraitAdvisor {
                 }
             }
         }
-        zoom = zoom.coerceIn(input.minZoom, input.maxZoom)
-        val needsSwitch = abs(input.currentZoom - zoom) >= 0.25f
-        val stepBack = if (zoom > input.currentZoom + 0.2f && input.distanceMeters != null) {
+        val recommendedLens = when (role) {
+            LensRole.ULTRA_WIDE -> realUltra
+            LensRole.MAIN -> realMain
+            LensRole.TELE_2X -> real2
+            LensRole.TELE_3X -> real3
+            LensRole.TELE_5X -> real5
+        }
+        if (useReal && recommendedLens != null) {
+            zoom = recommendedLens.opticalZoom ?: zoom
+        }
+        // With real lenses the value is the optical ratio shown to the user; with the legacy
+        // fallback it is a digital zoom ratio clamped to the current camera's range.
+        zoom = if (useReal) zoom else zoom.coerceIn(input.minZoom, input.maxZoom)
+        val recommendedLensKey = recommendedLens?.key
+        val needsSwitch = if (useReal && recommendedLensKey != null) {
+            input.currentLensKey != recommendedLensKey
+        } else {
+            abs(input.currentZoom - zoom) >= 0.25f
+        }
+        val stepBack = if (useReal && recommendedLens != null) {
+            val distance = input.distanceMeters
+            val currentFocal = (input.currentFocalMm ?: BASE_FOCAL_MM) * input.currentZoom
+            val targetFocal = recommendedLens.equivalentFocalMm?.toFloat()
+                ?: (currentFocal * (zoom / input.currentZoom))
+            if (distance != null && currentFocal > 0f && targetFocal > currentFocal + 0.5f) {
+                val required = distance * targetFocal / currentFocal
+                (required - distance).takeIf { it >= 0.3f }
+            } else null
+        } else if (zoom > input.currentZoom + 0.2f && input.distanceMeters != null) {
             val required = input.distanceMeters * zoom / input.currentZoom
             (required - input.distanceMeters).takeIf { it >= 0.3f }
         } else {
@@ -226,6 +278,33 @@ object PortraitAdvisor {
             light = input.light,
             fill = fillFor(input.light),
             warning = warning,
+            recommendedLensKey = recommendedLensKey,
         )
+    }
+
+    /** Maps a real rear lens to the portrait role it can fill, using optical zoom relative to the main lens. */
+    fun roleOf(lens: PortraitLens): LensRole? {
+        if (lens.isFront) return null
+        val zoom = lens.opticalZoom ?: lens.equivalentFocalMm?.let { it / BASE_FOCAL_MM }
+        if (zoom == null || zoom <= 0f) return null
+        return when {
+            zoom < 0.85f -> LensRole.ULTRA_WIDE
+            zoom < 1.35f -> LensRole.MAIN
+            zoom < 2.5f -> LensRole.TELE_2X
+            zoom < 4.0f -> LensRole.TELE_3X
+            else -> LensRole.TELE_5X
+        }
+    }
+
+    private fun pickLens(lenses: List<PortraitLens>, role: LensRole): PortraitLens? {
+        val target = when (role) {
+            LensRole.ULTRA_WIDE -> 0.5f
+            LensRole.MAIN -> 1f
+            LensRole.TELE_2X -> 2f
+            LensRole.TELE_3X -> 3f
+            LensRole.TELE_5X -> 5f
+        }
+        return lenses.filter { roleOf(it) == role }
+            .minByOrNull { abs((it.opticalZoom ?: 1f) - target) }
     }
 }

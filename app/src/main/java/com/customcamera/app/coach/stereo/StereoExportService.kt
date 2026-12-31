@@ -1,5 +1,6 @@
 package com.customcamera.app.coach.stereo
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
@@ -84,16 +86,20 @@ class StereoExportService : Service() {
                     onProgress = { progress -> updateProgress(progress) },
                     isCancelled = { cancelled.get() || !isActive },
                 )
-                runCatching {
-                    NotificationManagerCompat.from(this@StereoExportService).notify(
-                        NOTIF_ID,
-                        buildNotification(
-                            100,
-                            getString(R.string.stereo_export_saving),
-                            ongoing = true,
-                            cancel = false,
-                        ),
-                    )
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(this@StereoExportService, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    runCatching {
+                        NotificationManagerCompat.from(this@StereoExportService).notify(
+                            NOTIF_ID,
+                            buildNotification(
+                                100,
+                                getString(R.string.stereo_export_saving),
+                                ongoing = true,
+                                cancel = false,
+                            ),
+                        )
+                    }
                 }
                 val saved = MediaStoreHelper.publish(
                     contentResolver,
@@ -141,18 +147,26 @@ class StereoExportService : Service() {
         val now = System.currentTimeMillis()
         if (pct < 100 && now - lastNotifyAt < 400L) return
         lastNotifyAt = now
-        runCatching {
-            NotificationManagerCompat.from(this).notify(
-                NOTIF_ID,
-                buildNotification(pct, getString(R.string.stereo_export_progress, pct), ongoing = true, cancel = true),
-            )
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching {
+                NotificationManagerCompat.from(this).notify(
+                    NOTIF_ID,
+                    buildNotification(pct, getString(R.string.stereo_export_progress, pct), ongoing = true, cancel = true),
+                )
+            }
         }
     }
 
     private fun finishWithNotification(notification: Notification) {
         // Detach first so the foreground progress bar is replaced by the final notification.
         stopForegroundCompat(remove = false)
-        runCatching { NotificationManagerCompat.from(this).notify(NOTIF_ID, notification) }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { NotificationManagerCompat.from(this).notify(NOTIF_ID, notification) }
+        }
         stopSelf()
     }
 

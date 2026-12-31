@@ -2,6 +2,8 @@ package com.customcamera.app.settings
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -23,6 +25,7 @@ import androidx.preference.PreferenceManager
 import androidx.preference.SwitchPreferenceCompat
 import com.customcamera.app.BuildConfig
 import com.customcamera.app.R
+import com.customcamera.app.camera.CameraDiagnosticsStore
 import com.customcamera.app.coach.cloud.CloudPresets
 import com.customcamera.app.databinding.ActivitySettingsBinding
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
@@ -83,6 +86,10 @@ class SettingsFragment : PreferenceFragmentCompat() {
                 .setMessage(R.string.licenses_body)
                 .setPositiveButton(R.string.close, null)
                 .show()
+            true
+        }
+        findPreference<Preference>(KEY_DIAGNOSTICS)?.setOnPreferenceClickListener {
+            showDiagnostics()
             true
         }
         findPreference<Preference>(KEY_RESET)?.setOnPreferenceClickListener {
@@ -188,6 +195,20 @@ class SettingsFragment : PreferenceFragmentCompat() {
             .show()
     }
 
+    private fun showDiagnostics() {
+        val report = CameraDiagnosticsStore.report ?: getString(R.string.diagnostics_empty)
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.diagnostics_title)
+            .setMessage(report)
+            .setPositiveButton(R.string.diagnostics_copy) { _, _ ->
+                val clipboard = requireContext().getSystemService(ClipboardManager::class.java)
+                clipboard?.setPrimaryClip(ClipData.newPlainText(getString(R.string.diagnostics_title), report))
+                Toast.makeText(requireContext(), R.string.diagnostics_copied, Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(R.string.close, null)
+            .show()
+    }
+
     private fun openUrl(url: String) {
         try {
             startActivity(Intent(Intent.ACTION_VIEW, url.toUri()))
@@ -200,6 +221,7 @@ class SettingsFragment : PreferenceFragmentCompat() {
         private const val KEY_VERSION = "about_version"
         private const val KEY_PRIVACY = "about_privacy"
         private const val KEY_LICENSES = "about_licenses"
+        private const val KEY_DIAGNOSTICS = "about_diagnostics"
         private const val KEY_RESET = "action_reset"
     }
 }

@@ -35,6 +35,7 @@ import com.customcamera.app.coach.portrait.PortraitAdvisor
 import com.customcamera.app.coach.portrait.PortraitCard
 import com.customcamera.app.coach.portrait.PortraitDecision
 import com.customcamera.app.coach.portrait.PortraitInput
+import com.customcamera.app.coach.portrait.PortraitLens
 import com.customcamera.app.coach.portrait.PortraitShot
 import com.customcamera.app.coach.portrait.PortraitWarning
 import com.customcamera.app.coach.rules.RuleEngine
@@ -197,6 +198,16 @@ class CoachEngine(context: Context) {
     @Volatile
     private var minZoomRatio: Float = 1f
 
+    /** Equivalent focal length of the lens that is actually bound (before digital zoom). */
+    @Volatile
+    private var lensFocalMm: Float = PortraitAdvisor.BASE_FOCAL_MM
+
+    @Volatile
+    private var currentLensKey: String? = null
+
+    @Volatile
+    private var availableLenses: List<PortraitLens> = emptyList()
+
     @Volatile
     private var style: ShootingStyle = ShootingStyles.AUTO
 
@@ -228,6 +239,13 @@ class CoachEngine(context: Context) {
         zoomRatio = ratio
         maxZoomRatio = max
         minZoomRatio = min
+    }
+
+    /** Updates the real lens context: bound equivalent focal, lens key and selectable rear lenses. */
+    fun setLensInfo(focalMm: Int?, lensKey: String?, lenses: List<PortraitLens>) {
+        lensFocalMm = (focalMm?.toFloat() ?: PortraitAdvisor.BASE_FOCAL_MM).coerceAtLeast(1f)
+        currentLensKey = lensKey
+        availableLenses = lenses
     }
 
     /** Switches the shooting style: composition guide, subject placement, target size and tips. */
@@ -391,6 +409,7 @@ class CoachEngine(context: Context) {
     }
 
     /** Called from the camera analysis executor for every coaching frame. */
+    @ExperimentalGetImage
     fun analyzeFrame(proxy: ImageProxy) {
         if (!enabled) return
         val media = proxy.image ?: return
@@ -490,7 +509,7 @@ class CoachEngine(context: Context) {
             val faceBox = smoothed?.takeIf { it.kind == SubjectKind.FACE }?.box
             val portraitDecision = faceBox?.let { box ->
                 val faceWidthFraction = box.width / vs.width
-                val effectiveFocal = PortraitAdvisor.BASE_FOCAL_MM * zoomRatio
+                val effectiveFocal = lensFocalMm * zoomRatio
                 val distance = PortraitAdvisor.estimateDistance(faceWidthFraction, effectiveFocal)
                 val background = PortraitAdvisor.backgroundOf(stats, scene)
                 val light = PortraitAdvisor.lightOf(stats, scene)
@@ -503,6 +522,9 @@ class CoachEngine(context: Context) {
                         maxZoom = maxZoomRatio,
                         background = background,
                         light = light,
+                        availableLenses = availableLenses,
+                        currentLensKey = currentLensKey,
+                        currentFocalMm = lensFocalMm,
                     ),
                 )
             }
@@ -644,6 +666,7 @@ class CoachEngine(context: Context) {
             action = action,
             recommendedZoom = d.recommendedZoom,
             needsSwitch = d.needsSwitch,
+            recommendedLensKey = d.recommendedLensKey,
         )
     }
 

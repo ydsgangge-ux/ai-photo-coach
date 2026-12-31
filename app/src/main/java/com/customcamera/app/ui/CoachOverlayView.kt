@@ -1,5 +1,6 @@
 package com.customcamera.app.ui
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -154,6 +155,7 @@ class CoachOverlayView @JvmOverloads constructor(
         color = Color.argb(235, 255, 255, 255)
         textAlign = Paint.Align.LEFT
     }
+    @SuppressLint("Range") // Paint.alpha is 0..255, not the View alpha 0..1 the lint check assumes.
     private val ghostPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
         alpha = 64
     }

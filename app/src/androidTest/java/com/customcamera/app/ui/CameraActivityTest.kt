@@ -167,10 +167,10 @@ class CameraActivityTest {
             assumeTrue("needs front and back cameras", start.lenses.any { it.isFront } && start.lenses.any { !it.isFront })
             scenario.onActivity { it.findViewById<View>(R.id.flipButton).performClick() }
             waitUntil(10_000, message = "front camera") { scenario.state().let { it.ready && it.isFront } }
-            // Every individually exposed camera must bind (or fall back) without crashing.
-            for (lens in start.lenses) {
-                scenario.onActivity { it.selectCameraForTest(lens.cameraId) }
-                waitUntil(10_000, message = "camera ${lens.cameraId}") { scenario.state().let { it.ready && it.currentCameraId != null } }
+            // Every selectable real lens must bind (or fall back) without crashing.
+            for (lens in start.lenses.filter { it.selectable }) {
+                scenario.onActivity { it.selectCameraForTest(lens.key) }
+                waitUntil(10_000, message = "camera ${lens.key}") { scenario.state().let { it.ready && it.currentCameraId != null } }
             }
         }
     }
