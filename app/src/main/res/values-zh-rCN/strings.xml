@@ -26,6 +26,7 @@
     <string name="stereo_export_title">3D 并排视频</string>
     <string name="stereo_export_preparing">正在准备…</string>
     <string name="stereo_export_progress">正在处理 %1$d%%</string>
+    <string name="stereo_export_saving">正在保存到相册…</string>
     <string name="stereo_export_done">3D 并排视频已保存，点击查看</string>
     <string name="stereo_export_failed">生成失败：%1$s</string>
     <string name="stereo_export_cancel">取消</string>

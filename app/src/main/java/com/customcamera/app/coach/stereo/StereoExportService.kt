@@ -61,7 +61,7 @@ class StereoExportService : Service() {
             ACTION_CANCEL -> {
                 cancelled.set(true)
                 job?.cancel()
-                stopForegroundCompat()
+                stopForegroundCompat(remove = true)
                 stopSelf()
             }
             else -> stopSelf()
@@ -84,6 +84,17 @@ class StereoExportService : Service() {
                     onProgress = { progress -> updateProgress(progress) },
                     isCancelled = { cancelled.get() || !isActive },
                 )
+                runCatching {
+                    NotificationManagerCompat.from(this@StereoExportService).notify(
+                        NOTIF_ID,
+                        buildNotification(
+                            100,
+                            getString(R.string.stereo_export_saving),
+                            ongoing = true,
+                            cancel = false,
+                        ),
+                    )
+                }
                 val saved = MediaStoreHelper.publish(
                     contentResolver,
                     MediaStoreHelper.stereoVideoTarget(Date()),
@@ -101,12 +112,12 @@ class StereoExportService : Service() {
                 )
             } catch (e: CancellationException) {
                 Log.d(TAG, "export cancelled")
-                stopForegroundCompat()
+                stopForegroundCompat(remove = true)
                 stopSelf()
             } catch (e: Exception) {
                 if (cancelled.get() || e.message == "cancelled") {
                     Log.d(TAG, "export cancelled")
-                    stopForegroundCompat()
+                    stopForegroundCompat(remove = true)
                     stopSelf()
                 } else {
                     Log.w(TAG, "video 3D export failed", e)
@@ -139,8 +150,9 @@ class StereoExportService : Service() {
     }
 
     private fun finishWithNotification(notification: Notification) {
+        // Detach first so the foreground progress bar is replaced by the final notification.
+        stopForegroundCompat(remove = false)
         runCatching { NotificationManagerCompat.from(this).notify(NOTIF_ID, notification) }
-        stopForegroundCompat()
         stopSelf()
     }
 
@@ -174,7 +186,11 @@ class StereoExportService : Service() {
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-        if (progress != null) builder.setProgress(100, progress, false) else builder.setProgress(0, 0, true)
+        when {
+            progress != null -> builder.setProgress(100, progress, false)
+            ongoing -> builder.setProgress(0, 0, true)
+            else -> builder.setProgress(0, 0, false)
+        }
         if (cancel) {
             val cancelIntent = PendingIntent.getService(
                 this,
@@ -209,8 +225,9 @@ class StereoExportService : Service() {
             .onFailure { Log.w(TAG, "startForeground failed", it) }
     }
 
-    private fun stopForegroundCompat() {
-        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH) }
+    private fun stopForegroundCompat(remove: Boolean) {
+        val mode = if (remove) ServiceCompat.STOP_FOREGROUND_REMOVE else ServiceCompat.STOP_FOREGROUND_DETACH
+        runCatching { ServiceCompat.stopForeground(this, mode) }
     }
 
     override fun onDestroy() {

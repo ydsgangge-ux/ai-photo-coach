@@ -26,6 +26,7 @@
     <string name="stereo_export_title">3D SBS video</string>
     <string name="stereo_export_preparing">Preparing…</string>
     <string name="stereo_export_progress">Processing %1$d%%</string>
+    <string name="stereo_export_saving">Saving to gallery…</string>
     <string name="stereo_export_done">3D SBS video saved; tap to view</string>
     <string name="stereo_export_failed">Export failed: %1$s</string>
     <string name="stereo_export_cancel">Cancel</string>
