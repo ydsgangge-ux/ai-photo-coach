@@ -3,6 +3,7 @@ package com.customcamera.app.gallery
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.graphics.RectF
 import android.os.Bundle
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -39,6 +40,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import kotlin.math.roundToInt
 
 /**
  * Full-screen swipeable viewer for the app's captures, with share, edit,
@@ -339,14 +341,28 @@ class MediaViewerActivity : AppCompatActivity() {
         private fun attachVideoView(holder: Holder): VideoView {
             val b = holder.binding
             val vv = VideoView(this@MediaViewerActivity)
-            val lp = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER,
-            )
+            // Overlay the video exactly on the still image's displayed rect so the
+            // picture does not jump or shrink when playback starts.
+            val d = b.image.drawable
+            val lp = if (d != null && d.intrinsicWidth > 0 && d.intrinsicHeight > 0 && b.image.width > 0 && b.image.height > 0) {
+                val rect = RectF(0f, 0f, d.intrinsicWidth.toFloat(), d.intrinsicHeight.toFloat())
+                b.image.imageMatrix.mapRect(rect)
+                FrameLayout.LayoutParams(
+                    rect.width().roundToInt().coerceAtLeast(1),
+                    rect.height().roundToInt().coerceAtLeast(1),
+                ).apply {
+                    leftMargin = rect.left.roundToInt()
+                    topMargin = rect.top.roundToInt()
+                }
+            } else {
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER,
+                )
+            }
             b.videoHost.addView(vv, lp)
             holder.videoView = vv
-            b.image.isVisible = false
             b.playButton.isVisible = false
             vv.setOnCompletionListener { resetVideo(holder) }
             vv.setOnErrorListener { _, _, _ ->
