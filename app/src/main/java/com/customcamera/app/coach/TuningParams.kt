@@ -68,6 +68,13 @@ object TuningParams {
     /** Measure light and colour this often: about 1000 samples, no bitmap. */
     const val STATS_INTERVAL_MS = 300L
 
+    // --- Analysis pacing ---
+    /** Run the live coach's ML detectors at most this often; preview keeps its own frame rate. */
+    const val COACH_DETECT_INTERVAL_MS = 100L
+
+    /** Object labelling changes slowly and is only used for scene/subject hints, so run it less often than face detection. */
+    const val OBJECT_INTERVAL_MS = 300L
+
     // --- Shot score ---
     /** What each part counts for. */
     const val SCORE_WEIGHT_LEVEL = 0.25f

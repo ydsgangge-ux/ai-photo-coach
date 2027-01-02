@@ -60,6 +60,8 @@ class BarcodeDecoder {
 
     /** Reused upright luminance buffer; reallocated only when the frame size grows. */
     private var upright = ByteArray(0)
+    /** Reused 90°-rotated buffer for sideways 1D codes. */
+    private var rotated = ByteArray(0)
     private var frames = 0L
 
     /**
@@ -80,13 +82,91 @@ class BarcodeDecoder {
         copyUpright(luma, width, height, rowStride, pixelStride, rotation, outW)
 
         val source = PlanarYUVLuminanceSource(upright, outW, outH, 0, 0, outW, outH, false)
-        val found = decodeAll(source).ifEmpty {
-            if (frames % INVERTED_EVERY == 0L) decodeAll(InvertedLuminanceSource(source)) else emptyList()
+        var found = decodeAll(source)
+        if (found.isEmpty()) {
+            // Many labels print the bars inside a bordered table cell with only a
+            // 1-2 module gap, so ZXing's quiet-zone check sees the border line as an
+            // extra bar and fails. Retry with a tolerant Code 128 row scanner that
+            // ignores border bars/noise before and after the symbol.
+            val hit = Code128Fallback.decode(upright, outW, outH)
+            if (hit != null) {
+                frames++
+                return listOf(DecodedCode(hit.text, BarcodeFormat.CODE_128.name, fallbackBox(hit, outW, outH)))
+            }
+            if (frames % INVERTED_EVERY == 0L) {
+                found = decodeAll(InvertedLuminanceSource(source))
+            }
+        }
+        if (found.isEmpty()) {
+            val sideways = decodeSideways(outW, outH)
+            if (sideways != null) {
+                frames++
+                return sideways
+            }
         }
         frames++
         return found.distinctBy { it.text }.map { r ->
             DecodedCode(r.text, r.barcodeFormat.name, boxFor(r, outW, outH))
         }
+    }
+
+    /**
+     * 1D readers scan horizontal rows, so a barcode held sideways in an upright
+     * frame never crosses a scan line. Rotate the luminance plane by 90° and
+     * retry linear formats + Code 128. The direction alternates per frame, so
+     * clockwise and counter-clockwise sideways codes both resolve within two
+     * frames without paying for two rotations on every frame.
+     */
+    private fun decodeSideways(outW: Int, outH: Int): List<DecodedCode>? {
+        val rw = outH
+        val rh = outW
+        if (rotated.size < rw * rh) rotated = ByteArray(rw * rh)
+        if (frames % 2 == 0L) {
+            for (y in 0 until outH) {
+                val srcRow = y * outW
+                for (x in 0 until outW) {
+                    rotated[x * rw + (outH - 1 - y)] = upright[srcRow + x]
+                }
+            }
+        } else {
+            for (y in 0 until outH) {
+                val srcRow = y * outW
+                for (x in 0 until outW) {
+                    rotated[(outW - 1 - x) * rw + y] = upright[srcRow + x]
+                }
+            }
+        }
+        val source = PlanarYUVLuminanceSource(rotated, rw, rh, 0, 0, rw, rh, false)
+        val found = decodeLinearOnly(source)
+        if (found.isNotEmpty()) {
+            return found.distinctBy { it.text }.map { DecodedCode(it.text, it.barcodeFormat.name, null) }
+        }
+        val hit = Code128Fallback.decode(rotated, rw, rh)
+        if (hit != null) return listOf(DecodedCode(hit.text, BarcodeFormat.CODE_128.name, null))
+        return null
+    }
+
+    private fun decodeLinearOnly(source: LuminanceSource): List<Result> {
+        val bitmap = BinaryBitmap(HybridBinarizer(source))
+        return try {
+            otherMultiReader.decodeMultiple(bitmap, otherHints).toList()
+        } catch (_: ReaderException) {
+            emptyList()
+        } finally {
+            otherReader.reset()
+        }
+    }
+
+    private fun fallbackBox(hit: Code128Fallback.Hit, frameW: Int, frameH: Int): CodeBox {
+        val width = (hit.right - hit.left).toFloat().coerceAtLeast(1f)
+        val height = max(width * LINEAR_HEIGHT_RATIO, 24f)
+        val cy = hit.y.toFloat()
+        return CodeBox(
+            hit.left.toFloat().coerceIn(0f, frameW.toFloat()),
+            (cy - height / 2).coerceIn(0f, frameH.toFloat()),
+            hit.right.toFloat().coerceIn(0f, frameW.toFloat()),
+            (cy + height / 2).coerceIn(0f, frameH.toFloat()),
+        )
     }
 
     private fun decodeAll(source: LuminanceSource): List<Result> {

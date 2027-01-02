@@ -8,6 +8,12 @@
     <string name="mode_photo">拍照</string>
     <string name="mode_motion">动态</string>
     <string name="mode_video">视频</string>
+    <string name="mode_slowmo">慢动作</string>
+    <string name="slowmo_option_hw">%1$d× · %2$dfps</string>
+    <string name="slowmo_option_sw">%1$d× · 软件</string>
+    <string name="slowmo_hint">慢动作不录音 · 优先使用硬件高帧率</string>
+    <string name="slowmo_software_hint">当前镜头不支持硬件高速，已使用软件 2× 慢动作（无声音）</string>
+    <string name="slow_motion_processing">正在生成慢动作…</string>
     <string name="motion_capturing">动态照片拍摄中…</string>
     <string name="motion_saved">动态照片已保存，长按查看</string>
     <string name="motion_failed">动态照片拍摄失败</string>
@@ -45,6 +51,7 @@
     <string name="burst_count">连拍 · %1$d</string>
     <string name="error_recording_empty">没有录到内容：相机尚未启动，请重试。</string>
     <string name="error_recording_stopped">录制已停止（错误 %1$d）</string>
+    <string name="error_slow_motion_failed">生成慢动作失败：%1$s</string>
     <string name="cd_snapshot">录制时拍照</string>
     <string name="cd_swap_dual">交换前后摄像头</string>
     <string name="dual_hint">点按小窗可移动 · 切换按钮可交换镜头</string>
@@ -193,6 +200,14 @@
     <string name="stereo_failed">无法生成 3D 图</string>
     <string name="cd_stereo_image">3D 并排图</string>
     <string name="viewer_play">播放视频</string>
+    <string name="viewer_pause">暂停视频</string>
+    <string name="viewer_video_timeline">视频进度条</string>
+    <string name="viewer_prev_frame">上一帧</string>
+    <string name="viewer_next_frame">下一帧</string>
+    <string name="viewer_zoom_out">缩小时间轴</string>
+    <string name="viewer_zoom_in">放大时间轴</string>
+    <string name="viewer_zoom_reset">重置时间轴缩放</string>
+    <string name="viewer_frame_counter">帧 %1$d / %2$d</string>
     <string name="delete_title">删除此项目？</string>
     <string name="delete_body">它将从你的设备中移除。</string>
     <string name="delete_confirm">删除</string>

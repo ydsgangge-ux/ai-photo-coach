@@ -159,6 +159,56 @@ class BarcodeDecoderTest {
     }
 
     @Test
+    fun code128InsideTightlyBorderedLabelIsRecovered() {
+        // Industrial labels print bars inside a bordered table cell: the cell's
+        // vertical border lines sit only ~2 modules from the bars, so ZXing's
+        // quiet-zone check fails. The tolerant Code 128 fallback must still read it.
+        val c = Canvas(960, 480)
+        val text = "SP17D9TEB3C76JU"
+        val code = encode(text, BarcodeFormat.CODE_128, 640, 140)
+        val left = (c.w - code.width) / 2
+        val top = (c.h - code.height) / 2
+        for (y in top - 28 until top + code.height + 28) {
+            for (x in left - 34 until left + code.width + 34) c.px[y * c.w + x] = WHITE
+        }
+        for (y in 0 until code.height) {
+            for (x in 0 until code.width) c.px[(top + y) * c.w + left + x] = if (code[x, y]) BLACK else WHITE
+        }
+        val gap = 6
+        val line = 4
+        for (y in top - 28 until top + code.height + 28) {
+            for (x in left - gap - line until left - gap) c.px[y * c.w + x] = BLACK
+            for (x in left + code.width + gap until left + code.width + gap + line) c.px[y * c.w + x] = BLACK
+        }
+        val found = BarcodeDecoder().decode(sensorPlane(c, 0))
+        assertEquals(listOf(text), found.map { it.text })
+        assertEquals("CODE_128", found[0].format)
+    }
+
+    @Test
+    fun sidewaysCode128IsReadAfterRotationRetry() {
+        val c = Canvas(640, 960)
+        val text = "SP17D9TEB3C76JU"
+        val code = encode(text, BarcodeFormat.CODE_128, 520, 140)
+        val left = (c.w - code.height) / 2
+        val top = (c.h - code.width) / 2
+        for (y in top - 24 until top + code.width + 24) {
+            for (x in left - 24 until left + code.height + 24) c.px[y * c.w + x] = WHITE
+        }
+        for (y in 0 until code.height) {
+            for (x in 0 until code.width) {
+                // Rotate the symbol 90° clockwise inside the upright frame.
+                c.px[(top + x) * c.w + left + (code.height - 1 - y)] = if (code[x, y]) BLACK else WHITE
+            }
+        }
+        val decoder = BarcodeDecoder()
+        val frame = sensorPlane(c, 0)
+        // The retry direction alternates per frame, so one of two calls sees it upright.
+        val results = (0 until 2).flatMap { decoder.decode(frame) }
+        assertTrue("sideways code not read", results.any { it.text == text && it.format == "CODE_128" })
+    }
+
+    @Test
     fun emptySceneFindsNothingAndLeavesTheBufferPosition() {
         val c = Canvas(640, 480)
         val frame = sensorPlane(c, 90)

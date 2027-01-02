@@ -245,6 +245,23 @@ object CropMath {
     )
 
     /**
+     * The crop rect in *displayed* image pixels ([sourceWidth]×[sourceHeight] under
+     * [transform]), snapped to whole pixels and honouring [ratio] exactly. This is the
+     * rect the cropped bitmap represents; [toSourcePixels] maps it back to the source.
+     */
+    fun toDisplayPixels(
+        normalized: CropRect,
+        transform: EditTransform,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        ratio: Float? = null,
+    ): PixelRect {
+        require(sourceWidth > 0 && sourceHeight > 0) { "empty source ${sourceWidth}x$sourceHeight" }
+        val (dw, dh) = transform.displaySize(sourceWidth, sourceHeight)
+        return snapToPixels(normalized, dw, dh, ratio)
+    }
+
+    /**
      * Maps a crop given as fractions of the *displayed* image to a pixel rect in the
      * *source* bitmap ([sourceWidth]×[sourceHeight]) under [transform].
      *

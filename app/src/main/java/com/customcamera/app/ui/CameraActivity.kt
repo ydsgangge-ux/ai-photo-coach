@@ -75,6 +75,7 @@ import com.customcamera.app.core.FlashOption
 import com.customcamera.app.core.OrientationMath
 import com.customcamera.app.core.PipLayout
 import com.customcamera.app.core.ScanContent
+import com.customcamera.app.core.SlowMotionOption
 import com.customcamera.app.core.TimeFormat
 import com.customcamera.app.core.TimerOption
 import com.customcamera.app.core.VideoQualityOption
@@ -132,6 +133,7 @@ class CameraActivity : AppCompatActivity() {
     private var secureLaunch = false
     private var cameraStarted = false
     private var renderedModes: List<CaptureMode> = emptyList()
+    private var renderedSlowMotionOptions: List<SlowMotionOption> = emptyList()
     private var renderedPresets: List<Float> = emptyList()
     private var lastRendered: CameraState? = null
     private var lastCoachState: CoachUiState? = null
@@ -694,6 +696,7 @@ class CameraActivity : AppCompatActivity() {
         renderModes(state)
         renderTopBar(state)
         renderStyleRow(state)
+        renderSlowMotion(state)
         renderZoom(state)
         renderRecording(state)
         updateCoachOverlay(state)
@@ -711,7 +714,9 @@ class CameraActivity : AppCompatActivity() {
         if (mode == CaptureMode.PRO) proPanel.render(state)
         binding.barcodeOverlay.isVisible = mode == CaptureMode.SCAN
         if (mode != CaptureMode.SCAN) dismissScan()
-        binding.statusText.isVisible = mode == CaptureMode.SCAN && currentScan == null || captureBusy || state.burstShots > 0
+        binding.statusText.isVisible = state.slowMotionExporting || mode == CaptureMode.SCAN && currentScan == null ||
+            captureBusy || state.burstShots > 0
+        if (state.slowMotionExporting) binding.statusText.setText(R.string.slow_motion_processing)
         if (mode == CaptureMode.SCAN && currentScan == null) binding.statusText.setText(R.string.scan_hint)
         if (state.burstShots > 0) binding.statusText.text = getString(R.string.burst_count, state.burstShots)
         binding.histogram.isVisible = controller.histogramEnabled && mode.isPhotoLike && !mode.usesExtension
@@ -731,6 +736,7 @@ class CameraActivity : AppCompatActivity() {
             binding.focusIndicator.clear()
             updateLiveLabelLoop(mode == CaptureMode.PRO)
             if (mode == CaptureMode.DUAL && previous != null) Toast.makeText(this, R.string.dual_hint, Toast.LENGTH_SHORT).show()
+            if (mode == CaptureMode.SLOWMO) Toast.makeText(this, R.string.slowmo_hint, Toast.LENGTH_SHORT).show()
         }
         // DUAL reports its main camera; it must not overwrite the user's normal camera choice.
         val lensChanged = previous != null &&
@@ -746,7 +752,7 @@ class CameraActivity : AppCompatActivity() {
         // INVISIBLE (not GONE) while recording: keeps the zoom bar in place and holds the snapshot button's slot.
         binding.modeTabs.visibility = when {
             captureIntent -> View.GONE
-            state.recording != RecordingStatus.IDLE -> View.INVISIBLE
+            state.recording != RecordingStatus.IDLE || state.slowMotionExporting -> View.INVISIBLE
             else -> View.VISIBLE
         }
         val modes = when (launchMode) {
@@ -773,6 +779,7 @@ class CameraActivity : AppCompatActivity() {
     private fun renderTopBar(state: CameraState) {
         val mode = state.mode
         val recording = state.recording != RecordingStatus.IDLE
+        val locked = recording || state.slowMotionExporting
         val flashUsable = when {
             mode.usesTorch -> state.hasFlashUnit
             mode.usesExtension || mode == CaptureMode.DUAL -> false
@@ -793,14 +800,14 @@ class CameraActivity : AppCompatActivity() {
         )
 
         val timer = settings.timer
-        binding.timerButton.isVisible = mode != CaptureMode.SCAN && !recording
+        binding.timerButton.isVisible = mode != CaptureMode.SCAN && !locked
         binding.timerButton.text = if (timer == TimerOption.OFF) "" else getString(R.string.timer_seconds, timer.seconds)
         binding.timerButton.contentDescription = getString(
             R.string.cd_timer, if (timer == TimerOption.OFF) getString(R.string.timer_off) else getString(R.string.timer_seconds, timer.seconds),
         )
         binding.timerButton.iconTint = ContextCompat.getColorStateList(this, if (timer == TimerOption.OFF) R.color.white else R.color.accent)
 
-        binding.aspectButton.isVisible = mode != CaptureMode.SCAN && mode != CaptureMode.MOTION && !recording
+        binding.aspectButton.isVisible = mode != CaptureMode.SCAN && mode != CaptureMode.MOTION && mode != CaptureMode.SLOWMO && !locked
         binding.aspectButton.text = when {
             // Concurrent streams top out below 4K; the controller records DUAL at most at FHD.
             mode == CaptureMode.DUAL && settings.videoQuality == VideoQualityOption.UHD -> VideoQualityOption.FHD.label
@@ -814,18 +821,18 @@ class CameraActivity : AppCompatActivity() {
         binding.hdrButton.alpha = if (state.hdrEnabled) 1f else 0.7f
 
         val coachMode = mode == CaptureMode.PHOTO || mode == CaptureMode.PRO
-        binding.coachButton.isVisible = coachMode && !recording
+        binding.coachButton.isVisible = coachMode && !locked
         binding.coachButton.setTextColor(
             ContextCompat.getColor(this, if (settings.coachEnabled) R.color.accent else R.color.white),
         )
         binding.coachButton.alpha = if (settings.coachEnabled) 1f else 0.65f
 
         val hasLensChoices = hasLensChoices(state)
-        binding.lensButton.isVisible = hasLensChoices && mode != CaptureMode.DUAL &&
-            !(recording && mode == CaptureMode.MOTION)
-        binding.settingsButton.isVisible = !recording && !secureLaunch
+        binding.lensButton.isVisible = hasLensChoices && mode != CaptureMode.DUAL && !state.slowMotionExporting &&
+            !(recording && (mode == CaptureMode.MOTION || mode == CaptureMode.SLOWMO))
+        binding.settingsButton.isVisible = !locked && !secureLaunch
         binding.flipButton.isVisible = state.lenses.any { it.isFront } && state.lenses.any { !it.isFront } &&
-            !(mode == CaptureMode.DUAL && recording)
+            !state.slowMotionExporting && !(recording && (mode == CaptureMode.DUAL || mode == CaptureMode.SLOWMO))
         binding.flipButton.contentDescription = getString(if (mode == CaptureMode.DUAL) R.string.cd_swap_dual else R.string.cd_flip)
     }
 
@@ -879,7 +886,7 @@ class CameraActivity : AppCompatActivity() {
             TimeFormat.recording(state.recordingNanos)
         }
         binding.recordingDot.alpha = if (state.recording == RecordingStatus.PAUSED) 0.4f else 1f
-        binding.pauseButton.isVisible = recording && state.mode != CaptureMode.MOTION
+        binding.pauseButton.isVisible = recording && state.mode != CaptureMode.MOTION && state.mode != CaptureMode.SLOWMO
         binding.snapshotButton.isVisible = recording && state.mode == CaptureMode.VIDEO && state.snapshotAvailable &&
             launchMode == LaunchMode.NORMAL
         binding.thumbnail.isVisible = !recording && launchMode == LaunchMode.NORMAL && !secureLaunch
@@ -887,6 +894,57 @@ class CameraActivity : AppCompatActivity() {
         binding.pauseButton.contentDescription = getString(
             if (state.recording == RecordingStatus.PAUSED) R.string.cd_resume_recording else R.string.cd_pause_recording,
         )
+    }
+
+
+    /** Builds and updates the slow-motion recipe chips (hardware rates + software fallback). */
+    private fun renderSlowMotion(state: CameraState) {
+        val options = if (state.mode == CaptureMode.SLOWMO) state.slowMotionOptions else emptyList()
+        val recording = state.recording != RecordingStatus.IDLE
+        val show = options.isNotEmpty() && !recording && !state.slowMotionExporting
+        binding.slowMotionScroll.isVisible = show
+        if (options != renderedSlowMotionOptions) {
+            renderedSlowMotionOptions = options
+            binding.slowMotionRow.removeAllViews()
+            options.forEach { option ->
+                val label = if (option.hardware) {
+                    getString(R.string.slowmo_option_hw, option.factor, option.fps)
+                } else {
+                    getString(R.string.slowmo_option_sw, option.factor)
+                }
+                val chip = TextView(this).apply {
+                    setPadding(12.dp, 6.dp, 12.dp, 6.dp)
+                    setBackgroundResource(R.drawable.bg_round_scrim)
+                    setTextColor(ContextCompat.getColorStateList(this@CameraActivity, R.color.zoom_chip_text))
+                    textSize = 12f
+                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        marginStart = 2.dp
+                        marginEnd = 2.dp
+                    }
+                    text = label
+                    setOnClickListener {
+                        controller.setSlowMotionOption(option)
+                        feedback.haptic(this, settings.haptics)
+                    }
+                }
+                binding.slowMotionRow.addView(chip)
+            }
+        }
+        if (!show) return
+        options.forEachIndexed { i, option ->
+            val chip = binding.slowMotionRow.getChildAt(i) as? TextView ?: return@forEachIndexed
+            val selected = if (option.hardware) {
+                state.slowMotionHardware && state.slowMotionOption?.id == option.id
+            } else {
+                !state.slowMotionHardware && state.slowMotionOption != null
+            }
+            chip.isSelected = selected
+            chip.alpha = if (selected) 1f else 0.72f
+        }
     }
 
     /**
@@ -1425,6 +1483,7 @@ class CameraActivity : AppCompatActivity() {
             CaptureMode.PHOTO -> R.string.mode_photo
             CaptureMode.MOTION -> R.string.mode_motion
             CaptureMode.VIDEO -> R.string.mode_video
+            CaptureMode.SLOWMO -> R.string.mode_slowmo
             CaptureMode.DUAL -> R.string.mode_dual
             CaptureMode.PRO -> R.string.mode_pro
             CaptureMode.SCAN -> R.string.mode_scan
@@ -1497,6 +1556,7 @@ class CameraActivity : AppCompatActivity() {
                 val label = bound?.let { lensDisplayLabel(it) } ?: event.boundKey
                 Toast.makeText(this, getString(R.string.lens_fallback, label), Toast.LENGTH_LONG).show()
             }
+            CameraEvent.SlowMotionFallback -> Toast.makeText(this, R.string.slowmo_software_hint, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -1530,7 +1590,7 @@ class CameraActivity : AppCompatActivity() {
 
     private fun onShutter() {
         val st = controller.state.value
-        if (!st.ready || binding.reviewPanel.isVisible || motionBusy) return
+        if (!st.ready || binding.reviewPanel.isVisible || motionBusy || st.slowMotionExporting) return
         when {
             st.mode == CaptureMode.SCAN -> Unit
             st.recording != RecordingStatus.IDLE -> controller.stopRecording()
@@ -1758,7 +1818,7 @@ class CameraActivity : AppCompatActivity() {
         if (busy) {
             binding.statusText.setText(R.string.hold_still)
             binding.statusText.isVisible = true
-        } else if (controller.state.value.mode != CaptureMode.SCAN) {
+        } else if (controller.state.value.mode != CaptureMode.SCAN && !controller.state.value.slowMotionExporting) {
             binding.statusText.isVisible = false
         }
     }
@@ -1770,6 +1830,11 @@ class CameraActivity : AppCompatActivity() {
     }
 
     private fun startRecordingFlow() {
+        // Slow motion is always silent; never ask for the microphone permission in this mode.
+        if (controller.state.value.mode == CaptureMode.SLOWMO) {
+            beginRecording()
+            return
+        }
         val audioGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (settings.videoAudio && !audioGranted) {
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -1781,7 +1846,8 @@ class CameraActivity : AppCompatActivity() {
     private fun beginRecording() {
         feedback.recordingStarted(settings.shutterSound)
         feedback.haptic(binding.shutterButton, settings.haptics)
-        controller.startRecording(settings.videoAudio, if (settings.saveLocation) location.currentOrNull() else null)
+        val withAudio = settings.videoAudio && controller.state.value.mode != CaptureMode.SLOWMO
+        controller.startRecording(withAudio, if (settings.saveLocation) location.currentOrNull() else null)
     }
 
     private fun startCountdown(seconds: Int, action: () -> Unit) {
@@ -1842,7 +1908,7 @@ class CameraActivity : AppCompatActivity() {
     // ---------------------------------------------------------------------
 
     private fun selectMode(mode: CaptureMode) {
-        if (motionBusy) return
+        if (motionBusy || controller.state.value.slowMotionExporting) return
         cancelCountdown()
         controller.setMode(mode)
         feedback.haptic(binding.modeTabs, settings.haptics)
@@ -1858,7 +1924,7 @@ class CameraActivity : AppCompatActivity() {
 
     private fun flipCamera() {
         val st = controller.state.value
-        if (!binding.flipButton.isVisible) return
+        if (!binding.flipButton.isVisible || st.slowMotionExporting) return
         binding.flipButton.animate().rotationBy(180f).setDuration(300).start()
         binding.focusIndicator.clear()
         binding.exposureSlider.isVisible = false
@@ -1874,7 +1940,7 @@ class CameraActivity : AppCompatActivity() {
 
     private fun showLensPicker() {
         val st = controller.state.value
-        if (st.lenses.isEmpty()) return
+        if (st.lenses.isEmpty() || st.slowMotionExporting) return
         val recording = st.recording != RecordingStatus.IDLE
         // Video keeps a persistent recording across camera switches; other modes do not.
         if (recording && st.mode != CaptureMode.VIDEO) return

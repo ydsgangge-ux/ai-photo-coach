@@ -10,6 +10,8 @@ import androidx.annotation.WorkerThread
 import androidx.exifinterface.media.ExifInterface
 import com.customcamera.app.coach.effects.EffectBaker
 import com.customcamera.app.coach.effects.LookEdit
+import com.customcamera.app.coach.effects.TiltShiftEdit
+import com.customcamera.app.coach.effects.TiltShiftRenderer
 import com.customcamera.app.core.CropMath
 import com.customcamera.app.core.PhotoEdit
 import com.customcamera.app.settings.AppSettings
@@ -25,10 +27,11 @@ import java.util.Locale
  * DCIM/CustomCamera. The original is only ever opened for reading.
  *
  * Pipeline: decode (EXIF orientation applied, ≤50 MP) → crop + rotate/mirror in one
- * Bitmap.createBitmap call (so only the cropped result is allocated) → JPEG at the
- * user's quality into a private temp file → copy capture metadata into its EXIF →
- * publish to MediaStore. EXIF is written on the temp file because ExifInterface can
- * only rewrite a seekable file, which a MediaStore output stream is not.
+ * Bitmap.createBitmap call (so only the cropped result is allocated) → tilt-shift
+ * miniature effect and/or color look at full resolution → JPEG at the user's quality
+ * into a private temp file → copy capture metadata into its EXIF → publish to
+ * MediaStore. EXIF is written on the temp file because ExifInterface can only rewrite
+ * a seekable file, which a MediaStore output stream is not.
  */
 class PhotoEditSaver(context: Context) {
 
@@ -50,11 +53,25 @@ class PhotoEditSaver(context: Context) {
         }
     }
 
-    /** Saves [edit] and [look] of [source] and returns the new item's Uri. Throws on failure. */
+    /** Saves [edit], [look] and [tilt] of [source] and returns the new item's Uri. Throws on failure. */
     @WorkerThread
-    fun save(source: Uri, edit: PhotoEdit, look: LookEdit = LookEdit()): Uri {
+    fun save(
+        source: Uri,
+        edit: PhotoEdit,
+        look: LookEdit = LookEdit(),
+        tilt: TiltShiftEdit = TiltShiftEdit(),
+    ): Uri {
         val decoded = BitmapDecoding.decodeFullResolution(resolver, source, maxPixels = pixelBudget())
             ?: throw IOException("Cannot decode $source")
+        val (fullDisplayW, fullDisplayH) = edit.transform.displaySize(decoded.width, decoded.height)
+        // Where the cropped output sits in the full displayed image (needed by tilt-shift).
+        val displayRect = CropMath.toDisplayPixels(
+            normalized = edit.crop,
+            transform = edit.transform,
+            sourceWidth = decoded.width,
+            sourceHeight = decoded.height,
+            ratio = edit.aspect.ratio(fullDisplayW.toFloat(), fullDisplayH.toFloat()),
+        )
         val cropped = try {
             render(decoded, edit)
         } catch (e: Throwable) {
@@ -63,10 +80,21 @@ class PhotoEditSaver(context: Context) {
         }
         // createBitmap hands back its input when nothing changes; only free a real copy.
         if (cropped !== decoded) decoded.recycle()
-        val rendered = if (look.changesNothing) {
-            cropped
-        } else {
-            EffectBaker.render(cropped, look.matrix).also { cropped.recycle() }
+        val rendered = when {
+            !tilt.changesNothing -> {
+                val lookMatrix = if (look.changesNothing) null else look.matrix
+                TiltShiftRenderer.renderForSave(
+                    cropped = cropped,
+                    offsetX = displayRect.left,
+                    offsetY = displayRect.top,
+                    fullDisplayWidth = fullDisplayW,
+                    fullDisplayHeight = fullDisplayH,
+                    edit = tilt,
+                    lookMatrix = lookMatrix,
+                ).also { cropped.recycle() }
+            }
+            look.changesNothing -> cropped
+            else -> EffectBaker.render(cropped, look.matrix).also { cropped.recycle() }
         }
         val temp = File.createTempFile("edit", ".jpg", File(appContext.cacheDir, TEMP_DIR).apply { mkdirs() })
         val width = rendered.width

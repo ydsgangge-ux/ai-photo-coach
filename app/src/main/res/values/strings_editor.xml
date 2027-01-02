@@ -21,4 +21,19 @@
     <string name="cd_editor_flip">Flip horizontally</string>
     <string name="cd_editor_reset">Undo all changes</string>
     <string name="cd_crop_area">Crop area. Drag a corner or edge to resize, or drag inside to move it.</string>
+    <string name="editor_tilt">Tilt-shift</string>
+    <string name="editor_tilt_done">Done</string>
+    <string name="editor_tilt_auto">Auto align</string>
+    <string name="editor_tilt_remove">Remove</string>
+    <string name="editor_tilt_strength">Blur strength</string>
+    <string name="editor_tilt_width">Band width</string>
+    <string name="editor_tilt_angle">Tilt angle</string>
+    <string name="editor_tilt_hint">Drag to move the clear band; twist or pinch with two fingers to tilt or resize it.</string>
+    <string name="editor_tilt_no_subject">No face or subject found — drag the band into place</string>
+    <string name="cd_editor_tilt">Tilt-shift miniature effect</string>
+    <string name="cd_editor_tilt_auto">Align the clear band to the main subject</string>
+    <string name="cd_editor_tilt_remove">Remove the tilt-shift effect</string>
+    <string name="cd_editor_tilt_strength">Tilt-shift blur strength</string>
+    <string name="cd_editor_tilt_width">Tilt-shift clear band width</string>
+    <string name="cd_editor_tilt_angle">Tilt-shift clear band tilt angle</string>
 </resources>

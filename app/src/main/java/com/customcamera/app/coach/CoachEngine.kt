@@ -219,6 +219,10 @@ class CoachEngine(context: Context) {
     private var pose: BodyPose? = null
     private var poseAtMs: Long = 0L
     private var lastPoseAtMs: Long = 0L
+    private var lastAnalyzeAtMs: Long = 0L
+    private var lastObjectAtMs: Long = 0L
+    private var cachedObjectSubjects: List<Subject> = emptyList()
+    private var cachedSceneLabels: Map<String, Float> = emptyMap()
     private var stats: FrameStats? = null
     private var statsAtMs: Long = 0L
 
@@ -378,6 +382,9 @@ class CoachEngine(context: Context) {
         pose = null
         poseAtMs = 0L
         lastPoseAtMs = 0L
+        cachedObjectSubjects = emptyList()
+        cachedSceneLabels = emptyMap()
+        lastObjectAtMs = 0L
     }
 
     private fun resetTransient() {
@@ -391,6 +398,10 @@ class CoachEngine(context: Context) {
         sceneClassifier.reset()
         scene = SceneCondition.EVERYDAY
         sceneAtMs = 0L
+        lastAnalyzeAtMs = 0L
+        lastObjectAtMs = 0L
+        cachedObjectSubjects = emptyList()
+        cachedSceneLabels = emptyMap()
         resetAiFields()
         tipIndex = 0
         tipAtMs = 0L
@@ -418,6 +429,10 @@ class CoachEngine(context: Context) {
         val uprightH = if (rotation == 90 || rotation == 270) proxy.width else proxy.height
         if (uprightW <= 0 || uprightH <= 0) return
         val now = SystemClock.elapsedRealtime()
+        // The preview runs at 30-60 fps, but ML Kit detection only needs ~10 fps for
+        // live guidance. Skipping frames here cuts continuous CPU/GPU load and heat.
+        if (now - lastAnalyzeAtMs < TuningParams.COACH_DETECT_INTERVAL_MS) return
+        lastAnalyzeAtMs = now
         try {
             val faces = runCatching {
                 Tasks.await(faceDetector.process(InputImage.fromMediaImage(media, rotation)))
@@ -425,14 +440,33 @@ class CoachEngine(context: Context) {
                 Log.w(TAG, "face detection failed", it)
                 emptyList()
             }
-            val objects = runCatching {
-                Tasks.await(objectDetector.process(InputImage.fromMediaImage(media, rotation)))
-            }.getOrElse {
-                Log.w(TAG, "object detection failed", it)
-                emptyList()
+            // Object labels drive the slowly-changing scene pill; re-running that
+            // detector every frame adds heat without visible benefit.
+            if (now - lastObjectAtMs >= TuningParams.OBJECT_INTERVAL_MS) {
+                lastObjectAtMs = now
+                val objects = runCatching {
+                    Tasks.await(objectDetector.process(InputImage.fromMediaImage(media, rotation)))
+                }.getOrNull()
+                if (objects != null) {
+                    val subjects = ArrayList<Subject>(objects.size)
+                    val labels = HashMap<String, Float>()
+                    objects.forEach { obj ->
+                        val r = obj.boundingBox
+                        subjects += Subject(
+                            box = Box(r.left.toFloat(), r.top.toFloat(), r.right.toFloat(), r.bottom.toFloat()),
+                            kind = SubjectKind.OBJECT,
+                            confidence = obj.labels.maxOfOrNull { it.confidence } ?: 1f,
+                        )
+                        obj.labels.forEach { label ->
+                            labels[label.text] = maxOf(labels[label.text] ?: 0f, label.confidence)
+                        }
+                    }
+                    cachedObjectSubjects = subjects
+                    cachedSceneLabels = labels
+                }
             }
 
-            val candidates = ArrayList<Subject>(faces.size + objects.size)
+            val candidates = ArrayList<Subject>(faces.size + cachedObjectSubjects.size)
             faces.forEach { face ->
                 val r = face.boundingBox
                 candidates += Subject(
@@ -441,18 +475,7 @@ class CoachEngine(context: Context) {
                     confidence = 1f,
                 )
             }
-            val sceneLabels = HashMap<String, Float>()
-            objects.forEach { obj ->
-                val r = obj.boundingBox
-                candidates += Subject(
-                    box = Box(r.left.toFloat(), r.top.toFloat(), r.right.toFloat(), r.bottom.toFloat()),
-                    kind = SubjectKind.OBJECT,
-                    confidence = obj.labels.maxOfOrNull { it.confidence } ?: 1f,
-                )
-                obj.labels.forEach { label ->
-                    sceneLabels[label.text] = maxOf(sceneLabels[label.text] ?: 0f, label.confidence)
-                }
-            }
+            candidates += cachedObjectSubjects
 
             if (now - statsAtMs >= TuningParams.STATS_INTERVAL_MS) {
                 statsAtMs = now
@@ -481,7 +504,7 @@ class CoachEngine(context: Context) {
                 sceneAtMs = now
                 val faceArea = smoothed?.takeIf { it.kind == SubjectKind.FACE }
                     ?.let { it.box.area / vs.area } ?: 0f
-                scene = sceneClassifier.update(SceneEvidence(sceneLabels, stats, faceArea))
+                scene = sceneClassifier.update(SceneEvidence(cachedSceneLabels, stats, faceArea))
             }
 
             val facts = FrameFacts(

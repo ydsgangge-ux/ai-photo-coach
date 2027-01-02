@@ -178,6 +178,18 @@ class TimeFormatTest {
         assertEquals("2 KB", TimeFormat.fileSize(2048))
         assertEquals("4.2 MB", TimeFormat.fileSize(4_404_019))
     }
+
+    @Test
+    fun `frame timecode`() {
+        assertEquals(0, TimeFormat.frameIndex(0, 30.0))
+        assertEquals(1, TimeFormat.frameIndex(33, 30.0))
+        assertEquals(30, TimeFormat.frameIndex(1000, 30.0))
+        assertEquals("00:00:00", TimeFormat.frameTimecode(0, 30.0))
+        assertEquals("00:00:01", TimeFormat.frameTimecode(33, 30.0))
+        assertEquals("00:01:00", TimeFormat.frameTimecode(1000, 30.0))
+        assertEquals("1:00:00:00", TimeFormat.frameTimecode(3_600_000, 30.0))
+        assertEquals("00:00:59", TimeFormat.frameTimecode(983, 60.0))
+    }
 }
 
 class GridGeometryTest {

@@ -17,6 +17,7 @@ import android.location.Location
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import android.util.Range
 import android.util.Rational
 import android.util.Size
 import android.view.Surface
@@ -54,6 +55,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.ExperimentalPersistentRecording
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.HighSpeedVideoSessionConfig
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.PendingRecording
 import androidx.camera.video.Quality
@@ -87,8 +89,10 @@ import com.customcamera.app.core.PhotoQualityOption
 import com.customcamera.app.core.PipCorner
 import com.customcamera.app.core.PipLayout
 import com.customcamera.app.core.ScanContent
+import com.customcamera.app.core.SlowMotionOption
 import com.customcamera.app.core.VideoQualityOption
 import com.customcamera.app.gallery.MediaStoreHelper
+import com.customcamera.app.gallery.SlowMotionExporter
 import com.customcamera.app.settings.AppSettings
 import com.customcamera.app.util.await
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -136,6 +140,7 @@ class CameraController(
 
     private val mainExecutor = ContextCompat.getMainExecutor(context)
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private var provider: ProcessCameraProvider? = null
     private var extensions: ExtensionsManager? = null
@@ -145,6 +150,15 @@ class CameraController(
     private var videoConfig: VideoConfig? = null
     private var analysis: ImageAnalysis? = null
     private var recording: Recording? = null
+
+    /** Software slow-motion source clip (cache file) while recording / before export. */
+    private var slowMoRecordingFile: File? = null
+    @Volatile private var slowMoExportInput: File? = null
+    @Volatile private var slowMoExportOutput: File? = null
+    /** User's slow-motion choice within the session; null = hardware if available, else software. */
+    private var preferredSlowMoFps: Int? = null
+    private var lastSlowMoFallbackKey: String? = null
+    @Volatile private var released = false
 
     private var zoomObserver: Observer<ZoomState>? = null
     private var cameraStateObserver: Observer<XCameraState>? = null
@@ -229,6 +243,21 @@ class CameraController(
         val mirror: Boolean,
         val dual: Boolean,
         val physicalId: String?,
+        val targetFps: Int? = null,
+    )
+
+    /** High-speed capabilities and the software fallback for one camera/lens. */
+    private data class SlowMotionPlan(
+        val options: List<SlowMotionOption>,
+        val hardwareQualities: Map<String, Quality>,
+        val supports60: Boolean,
+    )
+
+    /** Slow-motion fields published into [CameraState] by [publishBound]. */
+    private data class SlowMotionUi(
+        val options: List<SlowMotionOption>,
+        val option: SlowMotionOption?,
+        val hardware: Boolean,
     )
 
     /**
@@ -437,6 +466,9 @@ class CameraController(
                     return true
                 } catch (e: Exception) {
                     lastError = e
+                    if (st.mode == CaptureMode.SLOWMO) {
+                        slowMoDiag("bind fail safe=$safeMode analysis=$allowAnalysis: " + e)
+                    }
                     if (selection == requested) {
                         failures += "${selection?.key ?: "default"} failed: ${e.message ?: e.javaClass.simpleName}"
                     }
@@ -534,13 +566,86 @@ class CameraController(
         }
         val selector = if (extensionMode != null && ext != null) ext.getExtensionEnabledCameraSelector(baseSelector, extensionMode) else baseSelector
 
+        val slowMoPlan = if (mode == CaptureMode.SLOWMO) slowMotionPlan(baseInfo, physicalId) else null
+        val slowMoSelected = slowMoPlan?.let { SlowMotionOption.select(it.options, preferredSlowMoFps) }
+        val forceSoftwareSlowMo = mode == CaptureMode.SLOWMO && (safeMode || !allowAnalysis)
+        val hardwareOption = slowMoSelected?.takeIf { it.hardware && !forceSoftwareSlowMo }
+        if (mode == CaptureMode.SLOWMO && slowMoPlan != null && hardwareOption != null) {
+            val quality = slowMoPlan.hardwareQualities[hardwareOption.id]
+                ?: throw IllegalStateException("Missing high-speed quality for ${hardwareOption.id}")
+            p.unbindAll()
+            closeDualOwner()
+            coach.clearOutputs()
+            // High-speed sessions forbid resolution selectors/frame rates on Preview and
+            // mirror/frame-rate settings on VideoCapture, so build both minimally.
+            val previewBuilder = Preview.Builder()
+            if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                Camera2Interop.Extender(previewBuilder).setPhysicalCameraId(physicalId)
+            }
+            val preview = previewBuilder.build().also {
+                it.surfaceProvider = previewView.surfaceProvider
+                if (physicalId != null) it.setPhysicalCameraId(physicalId)
+            }
+            val recorder = Recorder.Builder()
+                .setQualitySelector(QualitySelector.from(quality, FallbackStrategy.lowerQualityOrHigherThan(quality)))
+                .build()
+            val videoBuilder = VideoCapture.Builder(recorder).setTargetRotation(targetRotation)
+            if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                Camera2Interop.Extender(videoBuilder).setPhysicalCameraId(physicalId)
+            }
+            val video = videoBuilder.build().also { if (physicalId != null) it.setPhysicalCameraId(physicalId) }
+            val sessionConfig = HighSpeedVideoSessionConfig.Builder(video)
+                .setPreview(preview)
+                .setFrameRateRange(Range(hardwareOption.fps, hardwareOption.fps))
+                .setSlowMotionEnabled(true)
+                .build()
+            val bound = p.bindToLifecycle(lifecycleOwner, selector, sessionConfig)
+            boundExtensionKey = extensionKey
+            videoCapture = video
+            videoConfig = null
+            imageCapture = null
+            analysis = null
+            boundPeaking = false
+            boundCoach = false
+            val logicalId = idOf(baseInfo)
+            val lens = LensBinding.resolveDescriptor(inventory, selection, logicalId, physicalId)
+            val result = BindResult(logicalId, physicalId, lens?.key, selectorType, lens)
+            publishBound(
+                bound, baseInfo, mode, facingFront, supportedExtensions,
+                manualAllowed = false, result = result,
+                slowMotion = SlowMotionUi(slowMoPlan.options, hardwareOption, hardware = true),
+            )
+            lastSlowMoFallbackKey = null
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG, "Bound high-speed camera=$logicalId lens=${result.lensKey} physical=$physicalId fps=${hardwareOption.fps} quality=$quality")
+            }
+            return result
+        }
+
+        var slowMoSoftwareTargetFps: Int? = null
+        var slowMoActiveOption: SlowMotionOption? = null
+        if (mode == CaptureMode.SLOWMO && slowMoPlan != null) {
+            val selectedHardware = slowMoSelected?.hardware == true
+            val attempt0 = !safeMode && allowAnalysis
+            slowMoSoftwareTargetFps = when {
+                safeMode -> null
+                selectedHardware -> if (slowMoPlan.supports60) 60 else null
+                attempt0 -> if (slowMoPlan.supports60) 60 else null
+                else -> null
+            }
+            slowMoActiveOption = SlowMotionOption.software(slowMoSoftwareTargetFps ?: 30)
+        }
+
         // A persistent recording keeps running across unbind/rebind of its VideoCapture.
         p.unbindAll()
         closeDualOwner()
         coach.clearOutputs()
 
-        val useCases = buildUseCases(mode, baseInfo, extensionMode, baseSelector, facingFront, safeMode, allowAnalysis, physicalId)
-        val (shortSide, longSide) = if (mode == CaptureMode.VIDEO || mode == CaptureMode.MOTION) 9 to 16 else st.aspect.width to st.aspect.height
+        val useCases = buildUseCases(
+            mode, baseInfo, extensionMode, baseSelector, facingFront, safeMode, allowAnalysis, physicalId,
+            slowMotion = mode == CaptureMode.SLOWMO, slowMotionTargetFps = slowMoSoftwareTargetFps,
+        )
+        val (shortSide, longSide) = if (mode == CaptureMode.VIDEO || mode == CaptureMode.MOTION || mode == CaptureMode.SLOWMO) 9 to 16 else st.aspect.width to st.aspect.height
         val ratio = if (landscapeWindow) Rational(longSide, shortSide) else Rational(shortSide, longSide)
         val viewPort = ViewPort.Builder(ratio, previewView.display?.rotation ?: Surface.ROTATION_0)
             .setScaleType(ViewPort.FILL_CENTER)
@@ -552,7 +657,16 @@ class CameraController(
         val logicalId = idOf(baseInfo)
         val lens = LensBinding.resolveDescriptor(inventory, selection, logicalId, physicalId)
         val result = BindResult(logicalId, physicalId, lens?.key, selectorType, lens)
-        publishBound(bound, baseInfo, mode, facingFront, supportedExtensions, manualAllowed = extensionMode == null, result = result)
+        publishBound(
+            bound, baseInfo, mode, facingFront, supportedExtensions,
+            manualAllowed = extensionMode == null, result = result,
+            slowMotion = if (mode == CaptureMode.SLOWMO && slowMoPlan != null) {
+                SlowMotionUi(slowMoPlan.options, slowMoActiveOption, hardware = false)
+            } else null,
+        )
+        if (mode == CaptureMode.SLOWMO && slowMoPlan != null) {
+            notifySlowMotionFallback(slowMoPlan, slowMoActiveOption, logicalId, physicalId)
+        }
         if (BuildConfig.DEBUG) {
             Log.d(TAG, "Bound camera=$logicalId lens=${result.lensKey} physical=$physicalId selector=$selectorType mode=$mode ext=$extensionMode safe=$safeMode uses=${useCases.size}")
         }
@@ -568,6 +682,7 @@ class CameraController(
         supportedExtensions: Set<Int>,
         manualAllowed: Boolean,
         result: BindResult,
+        slowMotion: SlowMotionUi? = null,
     ): String {
         camera = bound
         val boundId = idOf(info)
@@ -630,6 +745,9 @@ class CameraController(
                 snapshotAvailable = (mode == CaptureMode.VIDEO || mode == CaptureMode.MOTION) && imageCapture != null,
                 rawActive = imageCapture?.outputFormat == ImageCapture.OUTPUT_FORMAT_RAW_JPEG,
                 ultraHdrActive = imageCapture?.outputFormat == ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR,
+                slowMotionOptions = slowMotion?.options ?: emptyList(),
+                slowMotionOption = slowMotion?.option,
+                slowMotionHardware = slowMotion?.hardware ?: false,
             )
         }
         updateDiagnostics(diagnostics)
@@ -715,10 +833,12 @@ class CameraController(
         safeMode: Boolean,
         allowAnalysis: Boolean,
         physicalId: String?,
+        slowMotion: Boolean = false,
+        slowMotionTargetFps: Int? = null,
     ): List<UseCase> {
         val st = _state.value
         val aspectStrategy = when {
-            mode == CaptureMode.VIDEO || mode == CaptureMode.MOTION || st.aspect == AspectOption.RATIO_16_9 -> AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+            mode == CaptureMode.VIDEO || mode == CaptureMode.MOTION || mode == CaptureMode.SLOWMO || st.aspect == AspectOption.RATIO_16_9 -> AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
             else -> AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
         }
 
@@ -741,12 +861,15 @@ class CameraController(
         boundPeaking = false
         boundCoach = false
         when (mode) {
-            CaptureMode.VIDEO, CaptureMode.MOTION -> {
-                useCases += obtainVideoCapture(info, front, safeMode, dual = false, motion = mode == CaptureMode.MOTION, physicalId = physicalId)
+            CaptureMode.VIDEO, CaptureMode.MOTION, CaptureMode.SLOWMO -> {
+                useCases += obtainVideoCapture(
+                    info, front, safeMode, dual = false, motion = mode == CaptureMode.MOTION, physicalId = physicalId,
+                    slowMotion = slowMotion, targetFps = if (mode == CaptureMode.SLOWMO) slowMotionTargetFps else null,
+                )
                 // Still capture while recording is an extra stream (PRIV preview + PRIV record +
                 // JPEG is guaranteed from LIMITED up, but not next to 10-bit HDR everywhere), so
                 // it is dropped with the other optional streams on the bind fallback ladder.
-                if (allowAnalysis && !safeMode) useCases += buildSnapshotCapture(physicalId)
+                if (mode != CaptureMode.SLOWMO && allowAnalysis && !safeMode) useCases += buildSnapshotCapture(physicalId)
             }
             CaptureMode.DUAL -> error("DUAL is bound by bindDual()")
             CaptureMode.SCAN -> useCases += buildBarcodeAnalysis(physicalId)
@@ -769,7 +892,7 @@ class CameraController(
                 }
             }
         }
-        if (mode != CaptureMode.VIDEO && mode != CaptureMode.MOTION && recording != null) {
+        if (mode != CaptureMode.VIDEO && mode != CaptureMode.MOTION && mode != CaptureMode.SLOWMO && recording != null) {
             // Never drop an active persistent recording when switching mode.
             videoCapture?.let { useCases += it }
         }
@@ -849,21 +972,26 @@ class CameraController(
         dual: Boolean,
         motion: Boolean = false,
         physicalId: String? = null,
+        slowMotion: Boolean = false,
+        targetFps: Int? = null,
     ): VideoCapture<Recorder> {
         val caps = Recorder.getVideoCapabilities(info)
         val config = VideoConfig(
             // Concurrent streams are limited to 720p/1440p by the platform; ask for at most FHD.
             // Motion photos keep the clip small (720p) because it is embedded in the JPEG.
+            // Software slow motion also caps at FHD so 60 fps is easier to sustain.
             quality = when {
                 motion -> VideoQualityOption.HD
+                slowMotion && settings.videoQuality == VideoQualityOption.UHD -> VideoQualityOption.FHD
                 dual && settings.videoQuality == VideoQualityOption.UHD -> VideoQualityOption.FHD
                 else -> settings.videoQuality
             },
-            hdr = !safeMode && !motion && settings.videoHdr && DynamicRange.HLG_10_BIT in caps.supportedDynamicRanges,
-            stabilization = !safeMode && settings.videoStabilization && caps.isStabilizationSupported,
+            hdr = !safeMode && !motion && !slowMotion && settings.videoHdr && DynamicRange.HLG_10_BIT in caps.supportedDynamicRanges,
+            stabilization = !safeMode && !slowMotion && settings.videoStabilization && caps.isStabilizationSupported,
             mirror = settings.mirrorFront,
             dual = dual,
             physicalId = physicalId,
+            targetFps = targetFps,
         )
         // DUAL takes a fresh VideoCapture on every (idle) bind: each DUAL bind is a new
         // LifecycleCamera, and a reused Recorder could still hold the previous session's
@@ -881,6 +1009,7 @@ class CameraController(
             // In DUAL the composited output is not a front-camera stream, so mirroring is left off.
             .setMirrorMode(if (config.mirror && !config.dual) MirrorMode.MIRROR_MODE_ON_FRONT_ONLY else MirrorMode.MIRROR_MODE_OFF)
             .setTargetRotation(targetRotation)
+        if (config.targetFps != null) builder.setTargetFrameRate(Range(config.targetFps, config.targetFps))
         if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             Camera2Interop.Extender(builder).setPhysicalCameraId(physicalId)
         }
@@ -891,6 +1020,141 @@ class CameraController(
                 videoCapture = it
                 videoConfig = config
             }
+    }
+
+    /**
+     * Probes CameraX high-speed capabilities for the camera/lens. Hardware options need
+     * a fixed frame rate >= 120 that is a multiple of 30 (the playback rate CameraX uses
+     * when slow motion is enabled); the software 2x option is always appended.
+     */
+    private fun slowMoDiag(text: String) {
+        if (!BuildConfig.DEBUG) return
+        runCatching { File(context.filesDir, "slowmo_diag.txt").appendText(text + "\n") }
+    }
+
+    private fun slowMotionPlan(info: CameraInfo, physicalId: String?): SlowMotionPlan {
+        val hwInfo = if (physicalId != null) {
+            runCatching { info.physicalCameraInfos.firstOrNull { idOf(it) == physicalId } }.getOrNull() ?: info
+        } else {
+            info
+        }
+        HighSpeedProfiles.install(info)
+        if (hwInfo !== info) HighSpeedProfiles.install(hwInfo)
+        val diag = StringBuilder("=== plan t=" + SystemClock.elapsedRealtime() +
+            " info=" + idOf(info) + " hw=" + idOf(hwInfo) + " physical=" + physicalId + "\n")
+        val hardware = mutableListOf<SlowMotionOption>()
+        val qualities = mutableMapOf<String, Quality>()
+        val c2 = runCatching { Camera2CameraInfo.from(hwInfo) }.getOrNull()
+        val c2Caps = runCatching {
+            c2?.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        }.getOrNull()
+        val c2HighSpeed = c2Caps?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO) == true
+        val streamMap = runCatching {
+            c2?.getCameraCharacteristic(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        }.getOrNull()
+        diag.appendLine("c2HighSpeed=" + c2HighSpeed)
+        if (c2HighSpeed && streamMap != null) {
+            val sizes = runCatching { streamMap.highSpeedVideoSizes }.getOrNull().orEmpty()
+            diag.appendLine("hsSizes=" + sizes.joinToString { it.width.toString() + "x" + it.height })
+            val candidates = sizes.mapNotNull { size ->
+                val mapped = highSpeedQualityFor(size) ?: return@mapNotNull null
+                Triple(mapped.first, mapped.second, size)
+            }.sortedWith(compareBy({ highSpeedQualityRank(it.first) }, { -it.third.width * it.third.height }))
+            for ((quality, tag, size) in candidates) {
+                val ranges = runCatching { streamMap.getHighSpeedVideoFpsRangesFor(size) }
+                    .getOrElse { emptyArray() }
+                diag.appendLine("hsFps " + size.width + "x" + size.height + "=" + ranges.joinToString())
+                for (range in ranges) {
+                    val fps = range.upper
+                    if (range.lower != fps) continue
+                    val option = SlowMotionOption.hardware("hw_" + tag + "_" + fps, fps, size.width, size.height) ?: continue
+                    if (hardware.none { it.fps == fps }) {
+                        hardware += option
+                        qualities[option.id] = quality
+                    }
+                }
+            }
+        }
+        if (hardware.isEmpty()) {
+            // Fallback: CameraX's own high-speed capability query (needs high-speed CamcorderProfile).
+            val caps = runCatching { Recorder.getHighSpeedVideoCapabilities(hwInfo) }.getOrNull()
+                ?: if (hwInfo !== info) runCatching { Recorder.getHighSpeedVideoCapabilities(info) }.getOrNull() else null
+            diag.appendLine("caps=" + (caps?.javaClass?.simpleName ?: "null"))
+            if (caps != null) {
+                val supported = runCatching { caps.getSupportedQualities(DynamicRange.SDR) }.getOrNull().orEmpty()
+                diag.appendLine("supported=" + supported.joinToString { it.toString() })
+                for ((quality, tag) in listOf(Quality.UHD to "uhd", Quality.FHD to "fhd", Quality.HD to "hd", Quality.SD to "sd")) {
+                    if (quality !in supported) continue
+                    val size = runCatching { caps.getResolution(quality, DynamicRange.SDR) }.getOrNull() ?: continue
+                    val ranges = runCatching { probeHighSpeedRanges(hwInfo, quality) }
+                        .onFailure { diag.appendLine("probe $tag ERR " + it) }
+                        .getOrNull().orEmpty()
+                    diag.appendLine("probe $tag size=" + size + " ranges=" + ranges.joinToString())
+                    for (range in ranges) {
+                        val fps = range.upper
+                        if (range.lower != fps) continue
+                        val option = SlowMotionOption.hardware("hw_" + tag + "_" + fps, fps, size.width, size.height) ?: continue
+                        if (hardware.none { it.fps == fps }) {
+                            hardware += option
+                            qualities[option.id] = quality
+                        }
+                    }
+                }
+            }
+        }
+        diag.appendLine("stdFps=" + runCatching { hwInfo.getSupportedFrameRateRanges().joinToString() }.getOrElse { "ERR" })
+        diag.appendLine("hwOptions=" + hardware.joinToString { it.id + "@" + it.fps })
+        slowMoDiag(diag.toString())
+        val sortedHardware = hardware.sortedBy { it.fps }
+        val supports60 = runCatching { hwInfo.getSupportedFrameRateRanges().any { it.upper >= 60 } }.getOrDefault(false) ||
+            (hwInfo !== info && runCatching { info.getSupportedFrameRateRanges().any { it.upper >= 60 } }.getOrDefault(false))
+        val software = SlowMotionOption.software(if (supports60) 60 else 30)
+        return SlowMotionPlan(sortedHardware + software, qualities, supports60)
+    }
+
+    /** Maps a Camera2 high-speed video size to the CameraX quality used for binding. */
+    private fun highSpeedQualityFor(size: Size): Pair<Quality, String>? = when {
+        size.width >= 3840 || size.height >= 2160 -> Quality.UHD to "uhd"
+        size.width >= 1920 || size.height >= 1080 -> Quality.FHD to "fhd"
+        size.width >= 1280 || size.height >= 720 -> Quality.HD to "hd"
+        size.width >= 640 && size.height >= 480 -> Quality.SD to "sd"
+        else -> null
+    }
+
+    /** Prefer 1080p high-speed (safer encoding) over 4K, then 720p, then SD. */
+    private fun highSpeedQualityRank(quality: Quality): Int = when (quality) {
+        Quality.FHD -> 0
+        Quality.UHD -> 1
+        Quality.HD -> 2
+        Quality.SD -> 3
+        else -> 9
+    }
+
+    /** Queries the high-speed frame-rate ranges for one quality via an unbound probe config. */
+    private fun probeHighSpeedRanges(info: CameraInfo, quality: Quality): Set<Range<Int>> {
+        val recorder = Recorder.Builder()
+            .setQualitySelector(QualitySelector.from(quality, FallbackStrategy.lowerQualityOrHigherThan(quality)))
+            .build()
+        val video = VideoCapture.Builder(recorder).setTargetRotation(targetRotation).build()
+        val preview = Preview.Builder().build().also { it.surfaceProvider = previewView.surfaceProvider }
+        val probe = HighSpeedVideoSessionConfig.Builder(video)
+            .setPreview(preview)
+            .setSlowMotionEnabled(true)
+            .build()
+        return info.getSupportedFrameRateRanges(probe)
+    }
+
+    /** Tells the UI once per camera/fallback when hardware high speed was not used. */
+    private fun notifySlowMotionFallback(plan: SlowMotionPlan, active: SlowMotionOption?, logicalId: String, physicalId: String?) {
+        val explicitSoftware = preferredSlowMoFps != null && plan.options.any { !it.hardware && it.fps == preferredSlowMoFps }
+        if (explicitSoftware) {
+            lastSlowMoFallbackKey = null
+            return
+        }
+        val key = logicalId + "#" + physicalId.orEmpty() + ":" + (active?.fps ?: 0)
+        if (key == lastSlowMoFallbackKey) return
+        lastSlowMoFallbackKey = key
+        emit(CameraEvent.SlowMotionFallback)
     }
 
     /**
@@ -967,7 +1231,7 @@ class CameraController(
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setResolutionSelector(
                 ResolutionSelector.Builder()
-                    .setResolutionStrategy(ResolutionStrategy(Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
+                    .setResolutionStrategy(ResolutionStrategy(Size(1920, 1080), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER))
                     .build()
             )
         if (physicalId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) Camera2Interop.Extender(builder).setPhysicalCameraId(physicalId)
@@ -1099,15 +1363,37 @@ class CameraController(
     fun setMode(mode: CaptureMode) {
         val st = _state.value
         if (st.mode == mode) return
-        // A recording is tied to the current binding; modes cannot change under it.
-        if (recording != null) return
+        // A recording (or software slow-motion export) is tied to the current binding.
+        if (recording != null || st.slowMotionExporting) return
         // Video and scan only have a torch; photo modes never keep it on. Leaving Pro restores auto
         // exposure because applyManual() clears Camera2 options outside PRO.
         val flash = flashFor(mode, st.flash)
         // DUAL reports the main camera's facing; restore the user's own facing on the way out.
         if (mode == CaptureMode.DUAL) nonDualFront = st.isFront
         val front = if (st.mode == CaptureMode.DUAL) nonDualFront else st.isFront
-        _state.update { it.copy(mode = mode, flash = flash, isFront = front) }
+        val leavingSlowMo = mode != CaptureMode.SLOWMO
+        if (leavingSlowMo) lastSlowMoFallbackKey = null
+        _state.update {
+            it.copy(
+                mode = mode,
+                flash = flash,
+                isFront = front,
+                slowMotionOptions = if (leavingSlowMo) emptyList() else it.slowMotionOptions,
+                slowMotionOption = if (leavingSlowMo) null else it.slowMotionOption,
+                slowMotionHardware = if (leavingSlowMo) false else it.slowMotionHardware,
+            )
+        }
+        rebind()
+    }
+
+    /** Selects one slow-motion recipe (hardware fps or software 2x); rebinds unless recording. */
+    fun setSlowMotionOption(option: SlowMotionOption) {
+        val st = _state.value
+        if (st.mode != CaptureMode.SLOWMO || recording != null || st.slowMotionExporting) return
+        if (st.slowMotionOptions.none { it.id == option.id }) return
+        if (st.slowMotionOption?.id == option.id && st.slowMotionHardware == option.hardware) return
+        preferredSlowMoFps = option.fps
+        lastSlowMoFallbackKey = null
         rebind()
     }
 
@@ -1142,6 +1428,7 @@ class CameraController(
     /** Toggles front/back, returning to the platform default camera for that facing. */
     fun switchFacing() {
         val st = _state.value
+        if (st.slowMotionExporting) return
         val targetFront = !st.isFront
         if (st.recording != RecordingStatus.IDLE && !canSwitchDuringRecording(targetFront = targetFront, mode = st.mode)) {
             emit(CameraEvent.Error(context.getString(recordingSwitchError(st.mode))))
@@ -1162,6 +1449,7 @@ class CameraController(
     /** Binds a specific real lens chosen in the lens picker. */
     fun selectCamera(selectionId: String) {
         val st = _state.value
+        if (st.slowMotionExporting) return
         val lens = st.lenses.firstOrNull { it.key == selectionId || it.selectionId == selectionId } ?: return
         if (!lens.selectable) {
             emit(CameraEvent.Error(context.getString(R.string.error_lens_unavailable, lens.unavailableReason ?: "")))
@@ -1187,6 +1475,7 @@ class CameraController(
     /** Returns to the platform default camera for the given facing. */
     fun selectCameraDefault(front: Boolean) {
         val st = _state.value
+        if (st.slowMotionExporting) return
         if (requestedLens == null && st.isFront == front) return
         if (st.recording != RecordingStatus.IDLE && !canSwitchDuringRecording(targetFront = front, mode = st.mode)) {
             emit(CameraEvent.Error(context.getString(recordingSwitchError(st.mode))))
@@ -1558,13 +1847,40 @@ class CameraController(
     val isRecording: Boolean get() = recording != null
 
     /**
-     * Starts a persistent recording (survives camera switches).
-     * Audio is recorded only when [withAudio] is true and the permission is granted.
+     * Starts a recording. Normal video records persistently (survives camera switches);
+     * slow motion never records audio and is silent in both hardware and software paths.
+     * Software slow motion records to a cache file that is re-timed and published on finalize.
      */
     @SuppressLint("MissingPermission") // Checked explicitly below.
     fun startRecording(withAudio: Boolean, location: Location?) {
         val vc = videoCapture ?: return emit(CameraEvent.Error(context.getString(R.string.error_video_not_ready)))
-        if (recording != null) return
+        val st = _state.value
+        if (recording != null || st.slowMotionExporting) return
+        if (st.mode == CaptureMode.SLOWMO) {
+            if (st.slowMotionHardware) {
+                val target = MediaStoreHelper.target(MediaNaming.Kind.VIDEO, Date())
+                val options = MediaStoreOutputOptions.Builder(context.contentResolver, target.collection)
+                    .setContentValues(target.values)
+                    .apply { location?.let { setLocation(it) } }
+                    .build()
+                val pending = vc.output.prepareRecording(context, options)
+                startRecordingWith(pending, withAudio = false)
+            } else {
+                val file = File(context.cacheDir, "slowmo_src_" + System.currentTimeMillis() + ".mp4")
+                file.parentFile?.mkdirs()
+                val options = FileOutputOptions.Builder(file).build()
+                val pending = vc.output.prepareRecording(context, options)
+                slowMoRecordingFile = file
+                try {
+                    startRecordingWith(pending, withAudio = false)
+                } catch (e: Exception) {
+                    slowMoRecordingFile = null
+                    runCatching { file.delete() }
+                    throw e
+                }
+            }
+            return
+        }
         val target = MediaStoreHelper.target(MediaNaming.Kind.VIDEO, Date())
         val options = MediaStoreOutputOptions.Builder(context.contentResolver, target.collection)
             .setContentValues(target.values)
@@ -1578,7 +1894,7 @@ class CameraController(
     @SuppressLint("MissingPermission") // Checked explicitly below.
     fun startRecordingToFile(file: File, withAudio: Boolean) {
         val vc = videoCapture ?: return emit(CameraEvent.Error(context.getString(R.string.error_video_not_ready)))
-        if (recording != null) return
+        if (recording != null || _state.value.slowMotionExporting) return
         val options = FileOutputOptions.Builder(file).build()
         val pending = vc.output.prepareRecording(context, options).asPersistentRecording()
         startRecordingWith(pending, withAudio)
@@ -1587,12 +1903,14 @@ class CameraController(
     @SuppressLint("MissingPermission") // Checked explicitly below.
     private fun startRecordingWith(pending: PendingRecording, withAudio: Boolean) {
         var prepared = pending
+        val slowMotion = _state.value.mode == CaptureMode.SLOWMO
         val audioGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (withAudio && audioGranted) prepared = prepared.withAudioEnabled()
+        if (!slowMotion && withAudio && audioGranted) prepared = prepared.withAudioEnabled()
         recording = prepared.start(mainExecutor) { event -> onRecordEvent(event) }
     }
 
     private fun onRecordEvent(event: VideoRecordEvent) {
+        if (released) return
         val nanos = event.recordingStats.recordedDurationNanos
         when (event) {
             is VideoRecordEvent.Start -> _state.update { it.copy(recording = RecordingStatus.RECORDING, recordingNanos = 0) }
@@ -1601,9 +1919,29 @@ class CameraController(
             is VideoRecordEvent.Status -> _state.update { it.copy(recordingNanos = nanos) }
             is VideoRecordEvent.Finalize -> {
                 recording = null
+                val slowMoFile = slowMoRecordingFile
+                slowMoRecordingFile = null
                 _state.update { it.copy(recording = RecordingStatus.IDLE, recordingNanos = 0) }
                 val uri = event.outputResults.outputUri
-                if (event.hasError() && event.error != VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE) {
+                val failed = event.hasError() && event.error != VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE
+                if (slowMoFile != null) {
+                    // Software slow motion: finalize wrote a cache clip; re-time it off the main thread.
+                    if (failed) {
+                        runCatching { slowMoFile.delete() }
+                        val message = if (event.error == VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
+                            context.getString(R.string.error_recording_empty)
+                        } else {
+                            context.getString(R.string.error_recording_stopped, event.error)
+                        }
+                        emit(CameraEvent.Error(message, event.cause))
+                    } else if (!slowMoFile.exists() || slowMoFile.length() == 0L) {
+                        runCatching { slowMoFile.delete() }
+                        emit(CameraEvent.Error(context.getString(R.string.error_recording_empty)))
+                    } else {
+                        val factor = _state.value.slowMotionOption?.takeIf { !it.hardware }?.factor ?: SlowMotionOption.SOFTWARE_FACTOR
+                        startSlowMotionExport(slowMoFile, factor)
+                    }
+                } else if (failed) {
                     if (uri != android.net.Uri.EMPTY) emit(CameraEvent.VideoSaved(uri))
                     val message = if (event.error == VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
                         // Stopped before the first frame reached the encoder (e.g. right after a camera swap).
@@ -1621,8 +1959,56 @@ class CameraController(
         }
     }
 
-    fun pauseRecording() = recording?.pause()
-    fun resumeRecording() = recording?.resume()
+    /** Re-times the software slow-motion clip and publishes it to the gallery. */
+    private fun startSlowMotionExport(input: File, factor: Int) {
+        val output = File(context.cacheDir, "slowmo_out_" + System.currentTimeMillis() + ".mp4")
+        slowMoExportInput = input
+        slowMoExportOutput = output
+        _state.update { it.copy(slowMotionExporting = true) }
+        ioExecutor.execute {
+            var publishedUri: android.net.Uri? = null
+            var failure: Throwable? = null
+            try {
+                SlowMotionExporter.export(input, output, factor)
+                if (!released) {
+                    val target = MediaStoreHelper.target(MediaNaming.Kind.VIDEO, Date())
+                    publishedUri = MediaStoreHelper.publish(context.contentResolver, target) { os ->
+                        output.inputStream().use { it.copyTo(os) }
+                    }
+                }
+            } catch (e: Exception) {
+                failure = e
+            } finally {
+                runCatching { input.delete() }
+                runCatching { output.delete() }
+                slowMoExportInput = null
+                slowMoExportOutput = null
+                val uri = publishedUri
+                val error = failure
+                mainExecutor.execute {
+                    if (released) return@execute
+                    _state.update { it.copy(slowMotionExporting = false) }
+                    if (uri != null) {
+                        emit(CameraEvent.VideoSaved(uri))
+                    } else {
+                        val reason = error?.message ?: error?.javaClass?.simpleName ?: "unknown"
+                        emit(CameraEvent.Error(context.getString(R.string.error_slow_motion_failed, reason), error))
+                    }
+                }
+            }
+        }
+    }
+
+    fun pauseRecording() {
+        if (_state.value.mode == CaptureMode.SLOWMO) return
+        recording?.pause()
+    }
+
+    fun resumeRecording() {
+        if (_state.value.mode == CaptureMode.SLOWMO) return
+        recording?.resume()
+    }
+
     fun stopRecording() = recording?.stop()
 
     private fun closeDualOwner() {
@@ -1632,13 +2018,21 @@ class CameraController(
 
     /** Releases resources that outlive the lifecycle-bound use cases. */
     fun release() {
+        released = true
         burstRunning = false
         recording?.stop()
         recording = null
+        slowMoRecordingFile?.let { runCatching { it.delete() } }
+        slowMoRecordingFile = null
+        slowMoExportInput?.let { runCatching { it.delete() } }
+        slowMoExportOutput?.let { runCatching { it.delete() } }
+        slowMoExportInput = null
+        slowMoExportOutput = null
         closeDualOwner()
         coach.shutdown()
         analysisExecutor.shutdown()
         extensionExecutor.shutdownNow()
+        ioExecutor.shutdownNow()
     }
 
     // ---------------------------------------------------------------------

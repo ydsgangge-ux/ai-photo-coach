@@ -21,4 +21,19 @@
     <string name="cd_editor_flip">水平翻转</string>
     <string name="cd_editor_reset">撤销所有更改</string>
     <string name="cd_crop_area">裁剪区域。拖动边角或边缘调整大小，或在内部拖动移动。</string>
+    <string name="editor_tilt">移轴</string>
+    <string name="editor_tilt_done">完成</string>
+    <string name="editor_tilt_auto">自动对焦</string>
+    <string name="editor_tilt_remove">移除移轴</string>
+    <string name="editor_tilt_strength">虚化强度</string>
+    <string name="editor_tilt_width">清晰带宽度</string>
+    <string name="editor_tilt_angle">倾斜角度</string>
+    <string name="editor_tilt_hint">单指拖动移动清晰带，双指旋转或捏合调整倾斜和宽度</string>
+    <string name="editor_tilt_no_subject">没有识别到人脸或主体，请拖动清晰带调整</string>
+    <string name="cd_editor_tilt">移轴微缩效果</string>
+    <string name="cd_editor_tilt_auto">将清晰带自动对准主体</string>
+    <string name="cd_editor_tilt_remove">移除移轴效果</string>
+    <string name="cd_editor_tilt_strength">移轴虚化强度</string>
+    <string name="cd_editor_tilt_width">移轴清晰带宽度</string>
+    <string name="cd_editor_tilt_angle">移轴清晰带倾斜角度</string>
 </resources>

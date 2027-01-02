@@ -95,6 +95,14 @@
                         app:singleSelection="true" />
 
                     <com.google.android.material.button.MaterialButton
+                        android:id="@+id/tiltShiftButton"
+                        style="@style/Widget.CustomCamera.EditorAction"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:contentDescription="@string/cd_editor_tilt"
+                        android:text="@string/editor_tilt" />
+
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/compareButton"
                         style="@style/Widget.CustomCamera.EditorAction"
                         android:layout_width="match_parent"
@@ -131,6 +139,131 @@
                             app:labelBehavior="gone" />
                     </LinearLayout>
 
+            <LinearLayout
+                android:id="@+id/tiltPanel"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="@dimen/screen_margin"
+                    android:paddingEnd="@dimen/screen_margin">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/tiltAutoFocusButton"
+                        style="@style/Widget.CustomCamera.EditorPanelButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:contentDescription="@string/cd_editor_tilt_auto"
+                        android:text="@string/editor_tilt_auto" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/tiltRemoveButton"
+                        style="@style/Widget.CustomCamera.EditorPanelButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:contentDescription="@string/cd_editor_tilt_remove"
+                        android:text="@string/editor_tilt_remove" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingStart="@dimen/screen_margin"
+                    android:paddingEnd="@dimen/screen_margin"
+                    android:text="@string/editor_tilt_hint"
+                    android:textAppearance="@style/TextAppearance.Material3.LabelSmall"
+                    android:textColor="@color/on_surface_variant" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="@dimen/screen_margin"
+                    android:paddingEnd="@dimen/screen_margin">
+
+                    <TextView
+                        android:layout_width="92dp"
+                        android:layout_height="wrap_content"
+                        android:text="@string/editor_tilt_strength"
+                        android:textAppearance="@style/TextAppearance.Material3.LabelSmall"
+                        android:textColor="@color/on_surface_variant" />
+
+                    <com.google.android.material.slider.Slider
+                        android:id="@+id/tiltStrengthSlider"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:contentDescription="@string/cd_editor_tilt_strength"
+                        android:stepSize="5"
+                        android:value="100"
+                        android:valueFrom="0"
+                        android:valueTo="100"
+                        app:labelBehavior="gone" />
+                </LinearLayout>
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="@dimen/screen_margin"
+                    android:paddingEnd="@dimen/screen_margin">
+
+                    <TextView
+                        android:layout_width="92dp"
+                        android:layout_height="wrap_content"
+                        android:text="@string/editor_tilt_width"
+                        android:textAppearance="@style/TextAppearance.Material3.LabelSmall"
+                        android:textColor="@color/on_surface_variant" />
+
+                    <com.google.android.material.slider.Slider
+                        android:id="@+id/tiltWidthSlider"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:contentDescription="@string/cd_editor_tilt_width"
+                        android:stepSize="1"
+                        android:value="12"
+                        android:valueFrom="4"
+                        android:valueTo="60"
+                        app:labelBehavior="gone" />
+                </LinearLayout>
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingStart="@dimen/screen_margin"
+                    android:paddingEnd="@dimen/screen_margin">
+
+                    <TextView
+                        android:layout_width="92dp"
+                        android:layout_height="wrap_content"
+                        android:text="@string/editor_tilt_angle"
+                        android:textAppearance="@style/TextAppearance.Material3.LabelSmall"
+                        android:textColor="@color/on_surface_variant" />
+
+                    <com.google.android.material.slider.Slider
+                        android:id="@+id/tiltAngleSlider"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:contentDescription="@string/cd_editor_tilt_angle"
+                        android:stepSize="1"
+                        android:value="0"
+                        android:valueFrom="-45"
+                        android:valueTo="45"
+                        app:labelBehavior="gone" />
+                </LinearLayout>
+            </LinearLayout>
 
                     <com.google.android.material.chip.ChipGroup
                         android:id="@+id/aspectChips"

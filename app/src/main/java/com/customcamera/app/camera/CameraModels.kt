@@ -10,6 +10,7 @@ import com.customcamera.app.core.LensMath
 import com.customcamera.app.core.PeakingMask
 import com.customcamera.app.core.PipCorner
 import com.customcamera.app.core.ScanContent
+import com.customcamera.app.core.SlowMotionOption
 
 /**
  * One real lens the user can pick. A logical multi-camera container and a
@@ -180,6 +181,14 @@ data class CameraState(
     val ultraHdrActive: Boolean = false,
     /** Shots started in the running burst; 0 when no burst is running. */
     val burstShots: Int = 0,
+    /** Selectable slow-motion recipes for the bound camera (hardware rates + software fallback). */
+    val slowMotionOptions: List<SlowMotionOption> = emptyList(),
+    /** Active slow-motion recipe; null outside SLOWMO mode. */
+    val slowMotionOption: SlowMotionOption? = null,
+    /** True when the current SLOWMO binding uses a CameraX high-speed session. */
+    val slowMotionHardware: Boolean = false,
+    /** True while a software slow-motion clip is being re-timed and published. */
+    val slowMotionExporting: Boolean = false,
 ) {
     val evSupported: Boolean get() = evMax > evMin
     val torchStrengthAdjustable: Boolean get() = torchStrengthMax > 1
@@ -210,6 +219,9 @@ sealed class CameraEvent {
 
     /** A requested physical lens could not be bound; the owning logical camera was used instead. */
     data class LensFallback(val requestedKey: String, val boundKey: String, val reason: String?) : CameraEvent()
+
+    /** Hardware high-speed slow motion was unavailable or failed to bind; software fallback is active. */
+    data object SlowMotionFallback : CameraEvent()
 }
 
 data class DetectedCode(val content: ScanContent, val box: RectF?)

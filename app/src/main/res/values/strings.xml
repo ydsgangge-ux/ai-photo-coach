@@ -8,6 +8,12 @@
     <string name="mode_photo">Photo</string>
     <string name="mode_motion">Motion</string>
     <string name="mode_video">Video</string>
+    <string name="mode_slowmo">Slow-mo</string>
+    <string name="slowmo_option_hw">%1$d× · %2$dfps</string>
+    <string name="slowmo_option_sw">%1$d× · Software</string>
+    <string name="slowmo_hint">Slow motion is silent · hardware high frame rate is used when available</string>
+    <string name="slowmo_software_hint">No hardware high-speed mode on this camera; using software 2× slow motion (silent)</string>
+    <string name="slow_motion_processing">Processing slow motion…</string>
     <string name="motion_capturing">Capturing motion photo…</string>
     <string name="motion_saved">Motion photo saved. Long-press to play.</string>
     <string name="motion_failed">Could not capture motion photo.</string>
@@ -45,6 +51,7 @@
     <string name="burst_count">Burst · %1$d</string>
     <string name="error_recording_empty">Nothing was recorded: the camera had not started yet. Try again.</string>
     <string name="error_recording_stopped">Recording stopped (error %1$d)</string>
+    <string name="error_slow_motion_failed">Could not create slow-motion clip: %1$s</string>
     <string name="cd_snapshot">Take a photo while recording</string>
     <string name="cd_swap_dual">Swap front and back cameras</string>
     <string name="dual_hint">Tap the inset to move it · flip button swaps cameras</string>
@@ -194,6 +201,14 @@
     <string name="stereo_failed">Could not create 3D image</string>
     <string name="cd_stereo_image">Side-by-side 3D image</string>
     <string name="viewer_play">Play video</string>
+    <string name="viewer_pause">Pause video</string>
+    <string name="viewer_video_timeline">Video timeline</string>
+    <string name="viewer_prev_frame">Previous frame</string>
+    <string name="viewer_next_frame">Next frame</string>
+    <string name="viewer_zoom_out">Zoom out timeline</string>
+    <string name="viewer_zoom_in">Zoom in timeline</string>
+    <string name="viewer_zoom_reset">Reset timeline zoom</string>
+    <string name="viewer_frame_counter">Frame %1$d / %2$d</string>
     <string name="delete_title">Delete this item?</string>
     <string name="delete_body">It will be removed from your device.</string>
     <string name="delete_confirm">Delete</string>

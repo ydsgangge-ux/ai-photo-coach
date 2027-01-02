@@ -24,6 +24,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.customcamera.app.R
 import com.customcamera.app.coach.effects.EffectLibrary
 import com.customcamera.app.coach.effects.LookEdit
+import com.customcamera.app.coach.effects.TiltShiftEdit
 import com.customcamera.app.core.CropAspect
 import com.customcamera.app.core.PhotoEdit
 import com.customcamera.app.databinding.ActivityPhotoEditorBinding
@@ -75,24 +76,40 @@ class PhotoEditorActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, backGuard)
         binding.saveButton.setOnClickListener { viewModel.save() }
         binding.rotateButton.setOnClickListener { binding.cropView.rotateClockwise() }
-        binding.flipButton.setOnClickListener { binding.cropView.flipHorizontally() }
+        binding.flipButton.setOnClickListener { flipPhoto() }
         binding.resetButton.setOnClickListener {
             binding.cropView.reset()
             viewModel.look = LookEdit()
+            viewModel.tilt = TiltShiftEdit()
+            viewModel.tiltPanelOpen = false
             applyLookToPreview()
+            applyTiltToUi()
+            viewModel.requestTiltPreview(immediate = true)
             syncControls(binding.cropView.edit)
         }
         buildAspectChips()
         buildLookChips()
         setupCompare()
         setupLookStrength()
+        setupTilt()
 
         binding.cropView.edit = viewModel.edit
         binding.cropView.onEditChanged = { edit ->
             viewModel.edit = edit
             syncControls(edit)
+            viewModel.requestTiltPreview()
+        }
+        binding.cropView.onTiltChanged = { tilt ->
+            viewModel.tilt = tilt
+            syncControls(binding.cropView.edit)
+            viewModel.requestTiltPreview()
+        }
+        binding.cropView.onTiltChangeFinished = {
+            applyTiltToUi()
+            viewModel.requestTiltPreview(immediate = true)
         }
         applyLookToPreview()
+        applyTiltToUi()
         syncControls(viewModel.edit)
 
         val metrics = resources.displayMetrics
@@ -101,7 +118,19 @@ class PhotoEditorActivity : AppCompatActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch { viewModel.preview.collect(::renderPreview) }
                 launch { viewModel.saveState.collect(::renderSaveState) }
+                launch { viewModel.tiltEffect.collect(::renderTiltEffect) }
             }
+        }
+    }
+
+    /** Mirrors the photo; the tilt-shift band angle mirrors with it so it stays on the content. */
+    private fun flipPhoto() {
+        val tilt = viewModel.tilt
+        binding.cropView.flipHorizontally()
+        if (tilt.enabled) {
+            viewModel.tilt = tilt.copy(angleDeg = -tilt.angleDeg)
+            applyTiltToUi()
+            viewModel.requestTiltPreview()
         }
     }
 
@@ -220,7 +249,109 @@ class PhotoEditorActivity : AppCompatActivity() {
         }
     }
 
-    /** Hold to see the photo without its color look. */
+    private fun setupTilt() {
+        binding.tiltShiftButton.setOnClickListener { onTiltShiftClicked() }
+        binding.tiltAutoFocusButton.setOnClickListener {
+            lifecycleScope.launch {
+                val aligned = viewModel.autoAlignTiltShift()
+                if (aligned) {
+                    applyTiltToUi()
+                    viewModel.requestTiltPreview(immediate = true)
+                } else {
+                    Toast.makeText(this@PhotoEditorActivity, R.string.editor_tilt_no_subject, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        binding.tiltRemoveButton.setOnClickListener {
+            viewModel.tilt = TiltShiftEdit()
+            viewModel.tiltPanelOpen = false
+            applyTiltToUi()
+            viewModel.requestTiltPreview(immediate = true)
+            syncControls(binding.cropView.edit)
+        }
+        binding.tiltStrengthSlider.addOnChangeListener { _, value, fromUser ->
+            if (!fromUser) return@addOnChangeListener
+            viewModel.tilt = viewModel.tilt.copy(strength = value / 100f)
+            binding.cropView.setTilt(viewModel.tilt)
+            viewModel.requestTiltPreview()
+            syncControls(binding.cropView.edit)
+        }
+        binding.tiltWidthSlider.addOnChangeListener { _, value, fromUser ->
+            if (!fromUser) return@addOnChangeListener
+            val crop = viewModel.edit.crop
+            val width = (value / 100f * crop.height).coerceIn(TiltShiftEdit.MIN_BAND_WIDTH, TiltShiftEdit.MAX_BAND_WIDTH)
+            viewModel.tilt = viewModel.tilt.copy(bandWidth = width)
+            binding.cropView.setTilt(viewModel.tilt)
+            viewModel.requestTiltPreview()
+            syncControls(binding.cropView.edit)
+        }
+        binding.tiltAngleSlider.addOnChangeListener { _, value, fromUser ->
+            if (!fromUser) return@addOnChangeListener
+            viewModel.tilt = viewModel.tilt.copy(angleDeg = value)
+            binding.cropView.setTilt(viewModel.tilt)
+            viewModel.requestTiltPreview()
+            syncControls(binding.cropView.edit)
+        }
+        for (slider in listOf(binding.tiltStrengthSlider, binding.tiltWidthSlider, binding.tiltAngleSlider)) {
+            slider.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+                override fun onStartTrackingTouch(slider: Slider) = Unit
+                override fun onStopTrackingTouch(slider: Slider) {
+                    viewModel.requestTiltPreview(immediate = true)
+                }
+            })
+        }
+    }
+
+    private fun onTiltShiftClicked() {
+        if (viewModel.tiltPanelOpen) {
+            viewModel.tiltPanelOpen = false
+            applyTiltToUi()
+        } else {
+            viewModel.tiltPanelOpen = true
+            if (!viewModel.tilt.enabled) {
+                viewModel.tilt = TiltShiftEdit.forCrop(viewModel.edit.crop)
+                applyTiltToUi()
+                viewModel.requestTiltPreview()
+                // Align to the main subject once on first enable; keep the crop centre if none.
+                lifecycleScope.launch {
+                    if (viewModel.autoAlignTiltShift()) {
+                        applyTiltToUi()
+                        viewModel.requestTiltPreview(immediate = true)
+                    }
+                }
+            } else {
+                applyTiltToUi()
+            }
+        }
+        syncControls(binding.cropView.edit)
+    }
+
+    /** Reflects the tilt state in the preview view, panel visibility, button label and sliders. */
+    private fun applyTiltToUi() {
+        val tilt = viewModel.tilt
+        val open = viewModel.tiltPanelOpen && tilt.enabled
+        binding.cropView.setTilt(tilt)
+        binding.cropView.setTiltGuideVisible(open)
+        binding.tiltShiftButton.text = getString(if (open) R.string.editor_tilt_done else R.string.editor_tilt)
+        binding.tiltPanel.isVisible = open
+        binding.aspectChips.isVisible = !open
+        if (tilt.enabled) {
+            setSliderValue(binding.tiltStrengthSlider, (tilt.strength * 100f).roundToInt().coerceIn(0, 100).toFloat(), 5f)
+            val crop = viewModel.edit.crop
+            val widthPct = if (crop.height > 0f) tilt.bandWidth / crop.height * 100f else 12f
+            setSliderValue(binding.tiltWidthSlider, widthPct.coerceIn(4f, 60f), 1f)
+            setSliderValue(binding.tiltAngleSlider, tilt.angleDeg.coerceIn(-45f, 45f), 1f)
+        }
+    }
+
+    /** Sets a slider without firing its user-change logic, snapping to [step]. */
+    private fun setSliderValue(slider: Slider, value: Float, step: Float) {
+        val snapped = (slider.valueFrom + ((value - slider.valueFrom) / step).roundToInt() * step)
+            .coerceIn(slider.valueFrom, slider.valueTo)
+        if (slider.value != snapped) slider.value = snapped
+    }
+
+    /** Hold to see the photo without its color look or tilt-shift effect. */
     private fun setupCompare() {
         binding.compareButton.setOnTouchListener { v, event ->
             when (event.actionMasked) {
@@ -245,12 +376,12 @@ class PhotoEditorActivity : AppCompatActivity() {
     private fun syncControls(edit: PhotoEdit) {
         chips[edit.aspect]?.takeUnless { it.isChecked }?.isChecked = true
         val saving = viewModel.saveState.value == PhotoEditorViewModel.SaveState.Saving
-        val lookChanged = !viewModel.look.changesNothing
-        val changed = !edit.isNoOp || edit.aspect != CropAspect.FREE || lookChanged
+        val visualChanged = !viewModel.look.changesNothing || !viewModel.tilt.changesNothing
+        val changed = !edit.isNoOp || edit.aspect != CropAspect.FREE || visualChanged || viewModel.tilt.enabled
         binding.resetButton.isEnabled = changed && !saving
-        binding.saveButton.isEnabled = (!edit.isNoOp || lookChanged) && binding.cropView.hasImage && !saving
-        binding.compareButton.isEnabled = lookChanged && !saving
-        backGuard.isEnabled = saving || !edit.isNoOp || lookChanged
+        binding.saveButton.isEnabled = (!edit.isNoOp || visualChanged) && binding.cropView.hasImage && !saving
+        binding.compareButton.isEnabled = visualChanged && !saving
+        backGuard.isEnabled = saving || !edit.isNoOp || visualChanged || viewModel.tilt.enabled
     }
 
     private fun renderPreview(preview: PhotoEditorViewModel.Preview) {
@@ -260,6 +391,8 @@ class PhotoEditorActivity : AppCompatActivity() {
                 previewSource = preview.bitmap
                 binding.cropView.setImage(preview.bitmap)
                 applyLookToPreview()
+                applyTiltToUi()
+                viewModel.requestTiltPreview(immediate = true)
                 syncControls(binding.cropView.edit)
             }
             PhotoEditorViewModel.Preview.Failed -> {
@@ -270,12 +403,19 @@ class PhotoEditorActivity : AppCompatActivity() {
         }
     }
 
+    private fun renderTiltEffect(effect: Bitmap?) {
+        binding.cropView.setTiltEffect(effect)
+    }
+
     private fun renderSaveState(state: PhotoEditorViewModel.SaveState) {
         val saving = state == PhotoEditorViewModel.SaveState.Saving
         binding.savingOverlay.isVisible = saving
         listOf(
             binding.rotateButton, binding.flipButton, binding.aspectChips, binding.cropView,
             binding.lookChips, binding.compareButton, binding.lookStrengthSlider,
+            binding.tiltShiftButton, binding.tiltPanel, binding.tiltAutoFocusButton,
+            binding.tiltRemoveButton, binding.tiltStrengthSlider, binding.tiltWidthSlider,
+            binding.tiltAngleSlider,
         ).forEach { it.isEnabled = !saving }
         syncControls(binding.cropView.edit)
         when (state) {

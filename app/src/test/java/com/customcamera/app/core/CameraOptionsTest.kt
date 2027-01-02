@@ -10,7 +10,7 @@ class CameraOptionsTest {
     @Test
     fun `extension modes are hidden when unsupported`() {
         val modes = CaptureMode.available(emptySet())
-        assertEquals(listOf(CaptureMode.PHOTO, CaptureMode.MOTION, CaptureMode.VIDEO, CaptureMode.PRO, CaptureMode.SCAN), modes)
+        assertEquals(listOf(CaptureMode.PHOTO, CaptureMode.MOTION, CaptureMode.VIDEO, CaptureMode.SLOWMO, CaptureMode.PRO, CaptureMode.SCAN), modes)
     }
 
     @Test
@@ -24,13 +24,16 @@ class CameraOptionsTest {
     fun `dual mode is listed only with a concurrent camera pair`() {
         assertFalse(CaptureMode.DUAL in CaptureMode.available(emptySet()))
         val modes = CaptureMode.available(emptySet(), dualSupported = true)
-        assertEquals(listOf(CaptureMode.PHOTO, CaptureMode.MOTION, CaptureMode.VIDEO, CaptureMode.DUAL, CaptureMode.PRO, CaptureMode.SCAN), modes)
+        assertEquals(listOf(CaptureMode.PHOTO, CaptureMode.MOTION, CaptureMode.VIDEO, CaptureMode.SLOWMO, CaptureMode.DUAL, CaptureMode.PRO, CaptureMode.SCAN), modes)
     }
 
     @Test
     fun `dual records video and has no capture flash or torch`() {
         assertTrue(CaptureMode.DUAL.isVideo)
         assertTrue(CaptureMode.VIDEO.isVideo)
+        assertTrue(CaptureMode.SLOWMO.isVideo)
+        assertTrue(CaptureMode.SLOWMO.usesTorch)
+        assertFalse(CaptureMode.SLOWMO.isPhotoLike)
         assertFalse(CaptureMode.DUAL.isPhotoLike)
         assertFalse(CaptureMode.DUAL.usesTorch)
         assertFalse(CaptureMode.PHOTO.isVideo)

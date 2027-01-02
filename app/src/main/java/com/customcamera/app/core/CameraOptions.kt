@@ -31,6 +31,9 @@ enum class CaptureMode(val key: String, val extensionMode: Int?) {
 
     VIDEO("video", null),
 
+    /** Slow-motion video: hardware high frame rate when available, software 2x otherwise. */
+    SLOWMO("slowmo", null),
+
     /**
      * Picture-in-picture video from the front and back cameras at once (CameraX
      * concurrent cameras). Only listed when the device reports a concurrent pair.
@@ -44,7 +47,7 @@ enum class CaptureMode(val key: String, val extensionMode: Int?) {
     SCAN("scan", null);
 
     /** Modes whose shutter records video. */
-    val isVideo: Boolean get() = this == VIDEO || this == DUAL
+    val isVideo: Boolean get() = this == VIDEO || this == SLOWMO || this == DUAL
 
     /** Motion photo: records a short clip alongside a still, but is presented as a photo mode. */
     val isMotion: Boolean get() = this == MOTION
@@ -53,7 +56,7 @@ enum class CaptureMode(val key: String, val extensionMode: Int?) {
     val usesExtension: Boolean get() = extensionMode != null
 
     /** Modes whose flash button controls a continuous torch instead of a capture flash. */
-    val usesTorch: Boolean get() = this == VIDEO || this == SCAN
+    val usesTorch: Boolean get() = this == VIDEO || this == SLOWMO || this == SCAN
 
     companion object {
         fun fromKey(key: String?): CaptureMode = entries.firstOrNull { it.key == key } ?: PHOTO
